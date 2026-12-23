@@ -1,0 +1,7 @@
+* -text
+*.msi binary
+*.wasm binary
+*.blob binary
+*.vhu binary
+*.ico binary
+*.bmp binary

@@ -1,0 +1,5 @@
+/target/
+/VectraHorizon.exe
+/VectraHorizon-*.exe
+/VectraHorizon-*-x64.msi
+*.pdb

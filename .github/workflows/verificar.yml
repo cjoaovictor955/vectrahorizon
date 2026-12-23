@@ -1,0 +1,46 @@
+name: Verificar código e instalador
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  integridade:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Conferir o MSI publicado e rejeitar uma cópia alterada
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Join-Path $env:RUNNER_TEMP 'VectraHorizon-1.7.2-x64.msi'
+          Invoke-WebRequest -Uri 'https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.7.2/VectraHorizon-1.7.2-x64.msi' -OutFile $msi -TimeoutSec 60
+          ./tools/conferir_release.ps1 -Arquivo $msi | Format-List
+          $copy = [IO.File]::ReadAllBytes($msi)
+          $copy[1024] = $copy[1024] -bxor 1
+          [IO.File]::WriteAllBytes($msi, $copy)
+          $rejected = $false
+          try { ./tools/conferir_release.ps1 -Arquivo $msi }
+          catch {
+              if ($_.Exception.Message -notmatch 'Authenticode|SHA-256|certificado') { throw }
+              $rejected = $true
+          }
+          if (!$rejected) { throw 'MSI adulterado aceito' }
+          Write-Output 'Cópia alterada rejeitada.'
+      - name: Testar JavaScript e WebAssembly
+        run: node --test tools/testar_classes.cjs tools/testar_cold.cjs src/audio/volume.test.cjs tools/wasm/test.cjs
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - run: cargo test --release --locked --all-features

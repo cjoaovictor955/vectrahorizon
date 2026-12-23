@@ -1,0 +1,46 @@
+[package]
+name = "vectra-horizon"
+version = "1.7.2"
+license = "MIT"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[[bin]]
+name = "VectraHorizon"
+path = "src/main.rs"
+
+[features]
+dev-mcp = []
+
+[dependencies]
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "native-tls", "static-sqlite"] }
+adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
+serde_json = "1"
+base64 = "0.23"
+html5ever = "0.40.1"
+percent-encoding = "2.3.2"
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+url = "2.5"
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_System_Com",
+    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_SystemInformation",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility",
+    "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Threading", "Win32_System_Services",
+    "Win32_System_Memory", "Win32_System_SystemServices"
+] }
+webview2-com = "0.39"
+
+[build-dependencies]
+cc = "1"
+find-msvc-tools = "0.1.18"
+
+[profile.release]
+# Keep unwinding for the reader, filters and DNS worker recovery paths.
+opt-level = "z"
+lto = "fat"
+strip = "symbols"
+codegen-units = 1

@@ -1,0 +1,67 @@
+#pragma code_page(65001)
+#include <winres.h>
+1 ICON "vectra.ico"
+1 24 "vectra.manifest"
+
+// Native system controls when Windows high contrast is enabled.
+200 DIALOGEX 0, 0, 236, 112
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Novo grupo"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "&Nome do grupo", -1, 12, 10, 212, 10
+    EDITTEXT 201, 12, 23, 212, 16, ES_AUTOHSCROLL
+    LTEXT "&Cor", -1, 12, 46, 212, 10
+    COMBOBOX 202, 12, 58, 212, 96, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
+    DEFPUSHBUTTON "Salvar", IDOK, 94, 84, 62, 18
+    PUSHBUTTON "Cancelar", IDCANCEL, 162, 84, 62, 18
+END
+
+203 DIALOGEX 0, 0, 212, 134
+STYLE DS_SETFONT | WS_POPUP | WS_CLIPCHILDREN
+EXSTYLE WS_EX_TOOLWINDOW
+FONT 10, "Segoe UI"
+BEGIN
+    EDITTEXT 201, 12, 30, 188, 18, ES_AUTOHSCROLL | WS_TABSTOP | NOT WS_BORDER
+    CONTROL "Azul", 210, "BUTTON", BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, 12, 60, 20, 20
+    CONTROL "Violeta", 211, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 43, 60, 20, 20
+    CONTROL "Verde", 212, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 74, 60, 20, 20
+    CONTROL "Laranja", 213, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 105, 60, 20, 20
+    CONTROL "Rosa", 214, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 136, 60, 20, 20
+    CONTROL "Turquesa", 215, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 167, 60, 20, 20
+    CONTROL "Cancelar", IDCANCEL, "BUTTON", BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, 12, 100, 86, 20
+    CONTROL "Criar grupo", IDOK, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 104, 100, 96, 20
+END
+
+230 DIALOGEX 0, 0, 280, 160
+STYLE DS_SETFONT | WS_POPUP | WS_CLIPCHILDREN
+EXSTYLE WS_EX_TOOLWINDOW
+FONT 10, "Segoe UI"
+BEGIN
+END
+
+1 VERSIONINFO
+ FILEVERSION VH_VERSION
+ PRODUCTVERSION VH_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS 0x40004L
+ FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041604b0"
+        BEGIN
+            VALUE "FileDescription", "VectraHorizon"
+            VALUE "FileVersion", VH_VERSION_STRING
+            VALUE "InternalName", "VectraHorizon"
+            VALUE "OriginalFilename", "VectraHorizon.exe"
+            VALUE "ProductName", "VectraHorizon"
+            VALUE "ProductVersion", VH_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0416, 1200
+    END
+END

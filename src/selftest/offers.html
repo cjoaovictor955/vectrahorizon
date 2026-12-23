@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<title>Verificação local de ofertas</title>
+<style>body{background:#11182a;color:#eee;font:17px system-ui;margin:5%}div{margin:12px}</style>
+<script>
+window.choices = 0;
+document.addEventListener("click", () => window.choices++, true);
+document.addEventListener("change", () => window.choices++, true);
+</script>
+<div id="card" aria-describedby="promo_desc_id" role="dialog">
+  <div>Use o Chrome, o navegador desenvolvido pelo Google</div>
+  <p id="promo_desc_id">Teste um navegador rápido e seguro com atualizações automáticas.</p>
+  <button>Não usar o Chrome</button><a role="button">Baixe o Chrome</a>
+  <label><input id="reports" type="checkbox" checked>Enviar estatísticas de uso e relatórios de erros ao Google</label>
+</div>
+<section id="nestedOffer">
+  <h2>Use o Chrome, o navegador desenvolvido pelo Google</h2>
+  <div>Teste um navegador rápido e seguro com atualizações automáticas.</div>
+  <div><button><span>Não usar o Chrome</span></button><button>Baixe o Chrome</button></div>
+  <label><input id="nestedReports" type="checkbox" checked>Enviar estatísticas de uso</label>
+</section>
+<section id="stagedOffer">
+  <h2>Uma experiência com o Chrome</h2>
+  <div><button>Não usar o Chrome</button></div>
+</section>
+<div id="results" role="main"><article><a href="/chrome/">Baixe o Chrome</a> Não usar o Chrome</article></div>
+<div id="login" role="dialog">Login no Chrome<input type="password"><button>Use o Chrome</button></div>
+<div id="consent" role="dialog">Cookies no Google Chrome<button>Recusar tudo</button><button>Aceitar tudo</button></div>
+<div id="other" aria-describedby="promo_desc_id">Use o tema escuro<button>Ativar</button></div>
+</html>

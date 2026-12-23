@@ -1,0 +1,701 @@
+//! Monotonic time from application start. Keep subsecond precision for quick
+//! tab switches and short sleep deadlines. No site identifiers.
+use std::{cell::Cell, time::Duration};
+
+#[derive(Clone, Copy)]
+pub enum WindowState {
+    Active,
+    Inactive,
+    Minimized(u64),
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum Mode {
+    #[default]
+    Economy,
+    Adaptive,
+    Fast,
+}
+
+// The previous two round trips in each direction, rounded up to seconds.
+// Tab ids are local to this window. A different pair discards the sample.
+#[derive(Default)]
+pub struct Alternation {
+    pair: Option<[u64; 2]>,
+    hidden: [u8; 2],
+    shown: [u8; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReturnTime {
+    #[default]
+    Unknown,
+    Quick,
+    Regular(u8),
+}
+
+impl Alternation {
+    pub fn switch(&mut self, from: u64, to: u64, away: Duration) {
+        let seconds = away
+            .as_secs()
+            .saturating_add(u64::from(away.subsec_nanos() != 0));
+        if self.pair == Some([to, from])
+            && let Ok(short @ 0..=11) = u8::try_from(seconds)
+        {
+            let samples = [self.hidden[1], short.max(1)];
+            self.hidden = self.shown;
+            self.shown = samples;
+        } else {
+            self.hidden = [0; 2];
+            self.shown = [0; 2];
+        }
+        self.pair = Some([from, to]);
+    }
+
+    pub fn forget(&mut self, id: u64) {
+        if self.pair.is_some_and(|p| p.contains(&id)) {
+            *self = Self::default();
+        }
+    }
+
+    pub fn expected(&self, id: u64, rank: usize, pages: usize) -> ReturnTime {
+        if rank != 0 || self.pair.is_none_or(|p| p[0] != id) {
+            return ReturnTime::Unknown;
+        }
+        match self.hidden {
+            [1..=4, 1..=4] => ReturnTime::Quick,
+            [a @ 8..=11, b @ 8..=11] if pages < 6 && a.abs_diff(b) <= 1 => {
+                ReturnTime::Regular(a.max(b))
+            }
+            _ => ReturnTime::Unknown,
+        }
+    }
+}
+
+pub struct Candidate {
+    pub index: usize,
+    pub score: f64,
+    pub hidden_at: Duration,
+    pub private: bool,
+}
+
+impl Candidate {
+    fn priority(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.hidden_at.cmp(&other.hidden_at))
+            .then_with(|| self.index.cmp(&other.index))
+    }
+}
+
+pub struct Usage {
+    weight: f64,
+    updated: u64,
+    // Events within one second share the same decay factor. Always decay
+    // from the last interaction, never from the previous rounded score.
+    last_score: Cell<(u64, f64)>,
+}
+impl Usage {
+    pub fn new(now: u64) -> Self {
+        Self::with_weight(now, 1.)
+    }
+    fn with_weight(now: u64, weight: f64) -> Self {
+        Self {
+            weight,
+            updated: now,
+            last_score: Cell::new((now, weight)),
+        }
+    }
+    pub fn score(&self, now: u64) -> f64 {
+        let (at, score) = self.last_score.get();
+        if at == now {
+            return score;
+        }
+        let score = self.weight * (-(now.saturating_sub(self.updated) as f64) / 900.).exp2();
+        self.last_score.set((now, score));
+        score
+    }
+    pub fn visit(&mut self, now: u64) {
+        *self = Self::with_weight(now, self.score(now).min(15.) + 1.);
+    }
+    pub fn record(&mut self, now: u64, active_secs: u64) {
+        *self = Self::with_weight(now, self.score(now) + (active_secs.min(180) as f64 / 60.));
+    }
+
+    // Use the weight as of the last interaction. An idle timer should not
+    // keep moving as the ranking score decays in the background.
+    pub fn brief(&self) -> bool {
+        self.weight < 1.3
+    }
+}
+
+pub fn eligible(selected: bool, protected: bool, audio: bool) -> bool {
+    !selected && !protected && !audio
+}
+
+const MAX_WARM_SLOTS: usize = 4;
+
+fn warm_slots(state: WindowState) -> usize {
+    match state {
+        WindowState::Minimized(900..) => 0,
+        WindowState::Minimized(300..) => 2,
+        WindowState::Minimized(60..) => 3,
+        WindowState::Inactive => 2,
+        _ => MAX_WARM_SLOTS,
+    }
+}
+
+// Only the warm prefix of each pool needs a strict order. On short lists
+// a single sort costs less than partitioning and selecting two prefixes.
+fn order_warm_slots(candidates: &mut [Candidate], limit: usize) {
+    const SMALL: usize = 32;
+    let descending = |a: &Candidate, b: &Candidate| b.priority(a);
+    if candidates.len() <= SMALL {
+        candidates.sort_unstable_by(descending);
+        return;
+    }
+    let mut end = candidates.len();
+    let mut i = 0;
+    while i < end {
+        if candidates[i].private {
+            end -= 1;
+            candidates.swap(i, end);
+        } else {
+            i += 1;
+        }
+    }
+    let (common, private) = candidates.split_at_mut(end);
+    for pool in [common, private] {
+        let prefix = if pool.len() > SMALL {
+            pool.select_nth_unstable_by(limit, descending).0
+        } else {
+            pool
+        };
+        prefix.sort_unstable_by(descending);
+    }
+}
+
+pub fn delay(state: WindowState, rank: usize, pressure: bool) -> u64 {
+    if pressure {
+        return 0;
+    }
+    let warm = rank < warm_slots(state);
+    match (state, warm) {
+        (WindowState::Minimized(15..), false) => 0,
+        (WindowState::Active, true) => 1800,
+        (WindowState::Active, false) => 300,
+        (_, true) => 900,
+        (_, false) => 90,
+    }
+}
+
+impl Mode {
+    pub fn sleep_at(
+        self,
+        idle_since: Duration,
+        budget: Duration,
+        expected: ReturnTime,
+        unfocused_since: Option<u64>,
+    ) -> Duration {
+        let due = idle_since + budget;
+        if !matches!(self, Self::Economy) {
+            return due;
+        }
+        // Only a visit to this page can restart the clock. Allow time for
+        // graphics cleanup (observed around 5–6 s) even for a fast pair.
+        let limit = match expected {
+            ReturnTime::Quick => 6,
+            ReturnTime::Regular(seconds) if unfocused_since.is_none() => u64::from(seconds) + 1,
+            _ => 8,
+        };
+        let due = due.min(idle_since + Duration::from_secs(limit));
+        if let Some(away) = unfocused_since {
+            // Losing focus must never postpone an already imminent suspension.
+            let inactive = idle_since.max(Duration::from_secs(away));
+            due.min(inactive + Duration::from_secs(7))
+        } else {
+            due
+        }
+    }
+
+    pub fn sleep_budget(
+        self,
+        state: WindowState,
+        rank: usize,
+        pressure: bool,
+        pages: usize,
+        usage: &Usage,
+    ) -> Duration {
+        let normal = Duration::from_secs(self.suspend_after(state, rank, pressure, pages));
+        if !matches!(self, Self::Economy) {
+            return normal;
+        }
+        // A quick visit is not evidence to keep the last background renderer
+        // running for ten minutes. TrySuspend keeps its JS heap and form state.
+        let limit = match (usage.brief(), rank, pages) {
+            // VectraPulso: after a burst, the reserved renderer may still
+            // draw via a worker. Freeze its document, keeping the controller.
+            (true, 0, 6..) if !matches!(state, WindowState::Active) => Duration::from_secs(2),
+            (true, 0, 6..) => Duration::from_secs(6),
+            (true, 0, _) => Duration::from_secs(15),
+            // Use the midpoint of the old one-second window. Avoid
+            // near-zero deadlines and long tails during a burst.
+            (true, _, 6..) => Duration::from_millis(500),
+            (true, _, _) => Duration::from_secs(3),
+            (false, 0, _) => Duration::from_secs(90),
+            (false, _, _) => Duration::from_secs(15),
+        };
+        normal.min(limit)
+    }
+
+    // Return a budget rank per tab. All tabs beyond the last possible warm
+    // slot share one rank, independent of their iteration order.
+    pub fn ranked(self, candidates: &mut [Candidate]) -> impl Iterator<Item = (usize, usize)> {
+        let limit = match self {
+            Self::Economy => 1,
+            Self::Adaptive => MAX_WARM_SLOTS,
+            Self::Fast => 2 * MAX_WARM_SLOTS,
+        };
+        let economy = matches!(self, Self::Economy);
+        let mut best: [Option<&Candidate>; 2] = [None; 2];
+        if economy {
+            for tab in candidates.iter() {
+                let winner = &mut best[usize::from(tab.private)];
+                if winner.is_none_or(|prev| tab.priority(prev).is_gt()) {
+                    *winner = Some(tab);
+                }
+            }
+        } else {
+            order_warm_slots(candidates, limit);
+        }
+        let mut ranks = [0; 2];
+        candidates.iter().map(move |tab| {
+            let pool = usize::from(tab.private);
+            let rank = if economy {
+                usize::from(best[pool].is_none_or(|winner| winner.index != tab.index))
+            } else {
+                let rank = ranks[pool];
+                ranks[pool] += 1;
+                rank.min(limit)
+            };
+            (tab.index, rank)
+        })
+    }
+
+    pub fn suspend_after(
+        self,
+        state: WindowState,
+        rank: usize,
+        pressure: bool,
+        pages: usize,
+    ) -> u64 {
+        // React to a burst of real pages. Never discard a live renderer or
+        // extend the existing deadline under pressure or minimization.
+        let cap = match (self, state) {
+            (Self::Economy, _) if pages >= 3 && rank >= 1 => 3,
+            (Self::Economy, WindowState::Inactive | WindowState::Minimized(_)) => 15,
+            (Self::Adaptive, WindowState::Active) if pages >= 6 && rank >= 3 => 8,
+            (Self::Adaptive, WindowState::Inactive | WindowState::Minimized(_))
+                if pages >= 6 && rank >= 2 =>
+            {
+                5
+            }
+            _ => u64::MAX,
+        };
+        self.timeout(state, rank, pressure).min(cap)
+    }
+
+    pub fn timeout(self, state: WindowState, rank: usize, pressure: bool) -> u64 {
+        let rank = match self {
+            Self::Economy => {
+                if rank == 0 {
+                    0
+                } else {
+                    4
+                }
+            }
+            Self::Adaptive => rank,
+            Self::Fast => rank / 2,
+        };
+        let secs = delay(state, rank, pressure);
+        match self {
+            Self::Economy => secs / 3,
+            Self::Adaptive => secs,
+            Self::Fast => secs * 2,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const NORMAL: WindowState = WindowState::Active;
+    #[test]
+    fn eco_preserves_winners_and_ties_across_independent_pools() {
+        let mut tabs = [
+            (3., 0, false),
+            (1., 5, true),
+            (2., 8, false),
+            (1., 6, true),
+            (1., 6, true),
+            (1., 3, false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (score, hidden_at, private))| Candidate {
+            index,
+            score,
+            hidden_at: Duration::from_secs(hidden_at),
+            private,
+        })
+        .collect::<Vec<_>>();
+        for mode in [Mode::Economy, Mode::Adaptive, Mode::Fast] {
+            let mut ranked = mode.ranked(&mut tabs).collect::<Vec<_>>();
+            ranked.sort_unstable();
+            let last = if matches!(mode, Mode::Economy) { 1 } else { 2 };
+            assert_eq!(
+                ranked,
+                [(0, 0), (1, last), (2, 1), (3, 1), (4, 0), (5, last)]
+            );
+        }
+    }
+
+    #[test]
+    fn rapid_switches_prefer_the_last_hidden_tab_over_a_higher_index() {
+        let mut tabs = [(0, 780), (1, 160)].map(|(index, millis)| Candidate {
+            index,
+            score: 1.,
+            hidden_at: Duration::from_millis(millis),
+            private: false,
+        });
+        for mode in [Mode::Economy, Mode::Adaptive, Mode::Fast] {
+            assert_eq!(
+                mode.ranked(&mut tabs).find(|&(_, rank)| rank == 0),
+                Some((0, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_scores_follow_the_last_interaction_even_in_the_same_second() {
+        let mut tab = Usage::new(0);
+        assert_eq!(tab.score(900), 0.5);
+        assert_eq!(tab.score(900), 0.5);
+        tab.record(900, 60);
+        assert_eq!(tab.score(900), 1.5);
+        tab.visit(900);
+        assert_eq!(tab.score(900), 2.5);
+        assert_eq!(tab.score(1800), 1.25);
+        assert_eq!(tab.score(2700), 0.625);
+    }
+
+    #[test]
+    fn bounded_ranks_match_full_priority_order_for_each_sleep_budget() {
+        for len in [0, 1, 9, 32, 33, 65, 127, 128] {
+            for private_every in [1, 2, 7, 129] {
+                let mut tabs: Vec<_> = (0..len)
+                    .map(|index| Candidate {
+                        index,
+                        private: (index + 1) % private_every == 0,
+                        score: ((index * 13) % 7) as f64,
+                        hidden_at: Duration::from_millis((index % 5) as u64),
+                    })
+                    .collect();
+                for (mode, limit) in [(Mode::Economy, 1), (Mode::Adaptive, 4), (Mode::Fast, 8)] {
+                    let mut expected = vec![0; len];
+                    for tab in &tabs {
+                        let ahead = tabs
+                            .iter()
+                            .filter(|other| {
+                                other.private == tab.private && other.priority(tab).is_gt()
+                            })
+                            .count();
+                        expected[tab.index] = ahead.min(limit);
+                        for state in [NORMAL, WindowState::Inactive, WindowState::Minimized(60)] {
+                            assert_eq!(
+                                mode.suspend_after(state, ahead, false, len),
+                                mode.suspend_after(state, expected[tab.index], false, len)
+                            );
+                        }
+                    }
+                    let mut actual = vec![usize::MAX; len];
+                    for (index, rank) in mode.ranked(&mut tabs) {
+                        actual[index] = rank;
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "len={len}, private_every={private_every}, limit={limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn factory_mode_keeps_one_favorite_while_focused() {
+        let mode = Mode::default();
+        assert!(matches!(mode, Mode::Economy));
+        assert_eq!(mode.suspend_after(NORMAL, 0, false, 10), 600);
+        assert_eq!(mode.suspend_after(NORMAL, 1, false, 10), 3);
+    }
+
+    #[test]
+    fn background_burst_suspends_the_brief_reserve_without_penalizing_returns() {
+        let mut t = Usage::new(0);
+        let wait = |mode: Mode, state, pressure, count, usage: &Usage| {
+            mode.sleep_budget(state, 0, pressure, count, usage)
+        };
+        let s = Duration::from_secs;
+        let away = WindowState::Inactive;
+        assert_eq!(wait(Mode::Economy, away, false, 6, &t), s(2));
+        assert_eq!(
+            wait(Mode::Economy, WindowState::Minimized(0), false, 10, &t),
+            s(2)
+        );
+        assert_eq!(wait(Mode::Economy, NORMAL, false, 6, &t), s(6));
+        assert_eq!(wait(Mode::Economy, away, true, 10, &t), s(0));
+        assert_eq!(wait(Mode::Economy, away, false, 5, &t), s(15));
+        assert_eq!(wait(Mode::Adaptive, away, false, 10, &t), s(900));
+        t.visit(1);
+        assert_eq!(wait(Mode::Economy, away, false, 10, &t), s(15));
+    }
+
+    #[test]
+    fn quick_visits_release_cpu_before_repeated_visits_only_in_economy() {
+        let s = Duration::from_secs;
+        let mut tab = Usage::new(10);
+        let wait = |mode: Mode, usage: &Usage, rank, pages| {
+            mode.sleep_budget(NORMAL, rank, false, pages, usage)
+        };
+        assert_eq!(wait(Mode::Economy, &tab, 0, 2), s(15));
+        assert_eq!(wait(Mode::Economy, &tab, 0, 10), s(6));
+        let half = Duration::from_millis(500);
+        assert_eq!(wait(Mode::Economy, &tab, 1, 10), half);
+        assert_eq!(wait(Mode::Economy, &tab, 1, 5), s(3));
+        assert_eq!(wait(Mode::Economy, &tab, 1, 6), half);
+        assert_eq!(Mode::Economy.sleep_budget(NORMAL, 1, true, 6, &tab), s(0));
+        let hidden = Duration::from_millis(10_980);
+        assert_eq!(
+            Mode::Economy.sleep_at(hidden, half, ReturnTime::Unknown, None),
+            hidden + half
+        );
+        assert_eq!(wait(Mode::Adaptive, &tab, 0, 2), s(1800));
+        assert_eq!(wait(Mode::Fast, &tab, 0, 2), s(3600));
+        tab.visit(50);
+        assert!(!tab.brief());
+        assert_eq!(wait(Mode::Economy, &tab, 0, 10), s(90));
+        assert_eq!(
+            Mode::Economy.sleep_budget(WindowState::Inactive, 0, false, 2, &tab),
+            s(15)
+        );
+        assert_eq!(Mode::Economy.sleep_budget(NORMAL, 0, true, 10, &tab), s(0));
+        let mut engaged = Usage::new(0);
+        engaged.record(30, 30);
+        assert_eq!(wait(Mode::Economy, &engaged, 0, 2), s(90));
+    }
+
+    #[test]
+    fn switching_other_pages_does_not_restart_a_favorites_deadline() {
+        let s = Duration::from_secs;
+        let mut tabs = Alternation::default();
+        tabs.switch(1, 2, s(1));
+        for (a, b) in [(2, 3), (3, 2), (2, 3), (3, 2), (2, 3), (3, 2)] {
+            tabs.switch(a, b, s(2));
+            let due = Mode::Economy.sleep_at(s(10), s(90), tabs.expected(1, 0, 3), None);
+            assert_eq!(due, s(18));
+        }
+        assert_eq!(tabs.expected(2, 0, 3), ReturnTime::Unknown);
+        assert_eq!(tabs.expected(3, 0, 3), ReturnTime::Quick);
+    }
+
+    #[test]
+    fn losing_focus_or_leaving_the_pair_keeps_an_earlier_deadline() {
+        let s = Duration::from_secs;
+        let mut pair = Alternation::default();
+        for _ in 0..3 {
+            pair.switch(1, 2, s(1));
+            pair.switch(2, 1, s(1));
+        }
+        let mut tab = crate::Tab::new(2, 10, false);
+        let expected = tab.idle_pattern(&pair, 0, 3);
+        assert_eq!(expected, ReturnTime::Quick);
+        assert_eq!(
+            Mode::Economy.sleep_at(tab.idle_since(), s(90), expected, None),
+            s(16)
+        );
+        pair = Alternation::default();
+        let expected = tab.idle_pattern(&pair, 0, 3);
+        assert_eq!(
+            Mode::Economy.sleep_at(tab.idle_since(), s(90), expected, Some(15)),
+            s(16)
+        );
+        pair.switch(1, 3, s(1));
+        assert_eq!(tab.idle_pattern(&pair, 0, 3), ReturnTime::Quick);
+        tab.begin_idle(s(21));
+        assert_eq!(tab.idle_pattern(&pair, 0, 3), ReturnTime::Unknown);
+    }
+
+    #[test]
+    fn return_times_need_two_round_trips_and_are_directional() {
+        let s = Duration::from_secs;
+        let mut pair = Alternation::default();
+        pair.switch(8, 9, s(0));
+        pair.switch(9, 8, Duration::from_millis(9_350));
+        pair.switch(8, 9, Duration::from_millis(450));
+        assert_eq!(pair.expected(8, 0, 2), ReturnTime::Unknown);
+        pair.switch(9, 8, s(9));
+        assert_eq!(pair.expected(9, 0, 2), ReturnTime::Unknown);
+        pair.switch(8, 9, s(1));
+        assert_eq!(pair.expected(8, 0, 2), ReturnTime::Regular(10));
+        let mut tab = crate::Tab::new(8, 10, false);
+        assert_eq!(tab.idle_pattern(&pair, 0, 2), ReturnTime::Regular(10));
+        assert_eq!(
+            tab.idle_pattern(&Alternation::default(), 0, 2),
+            ReturnTime::Unknown
+        );
+        assert_eq!(pair.expected(8, 1, 2), ReturnTime::Unknown);
+        assert_eq!(pair.expected(8, 0, 6), ReturnTime::Unknown);
+        assert_eq!(pair.expected(9, 0, 2), ReturnTime::Unknown);
+        pair.switch(9, 8, s(1));
+        assert_eq!(pair.expected(9, 0, 2), ReturnTime::Quick);
+        pair.switch(8, 9, s(2));
+        assert_eq!(pair.expected(8, 0, 2), ReturnTime::Unknown);
+    }
+
+    #[test]
+    fn stale_or_discontinuous_switches_lose_both_directions() {
+        let s = Duration::from_secs;
+        let mut tabs = Alternation::default();
+        for _ in 0..3 {
+            tabs.switch(3, 4, s(1));
+            tabs.switch(4, 3, s(1));
+        }
+        tabs.forget(5);
+        assert_eq!(tabs.expected(4, 0, 2), ReturnTime::Quick);
+        tabs.switch(3, 4, s(11) + Duration::from_nanos(1));
+        assert_eq!(tabs.expected(3, 0, 2), ReturnTime::Unknown);
+        tabs.switch(4, 3, s(1));
+        assert_eq!(tabs.expected(4, 0, 2), ReturnTime::Unknown);
+        for _ in 0..2 {
+            tabs.switch(3, 4, s(1));
+            tabs.switch(4, 3, s(1));
+        }
+        assert_eq!(tabs.expected(4, 0, 2), ReturnTime::Quick);
+        tabs.forget(3);
+        assert_eq!(tabs.expected(4, 0, 2), ReturnTime::Unknown);
+        tabs.switch(3, 4, s(1));
+        assert_eq!(tabs.expected(3, 0, 2), ReturnTime::Unknown);
+    }
+
+    #[test]
+    fn leaving_a_window_caps_hidden_work_without_cutting_short_a_quick_switch() {
+        use ReturnTime::{Quick, Regular, Unknown};
+        let s = Duration::from_secs;
+        let mode = Mode::Economy;
+        // Regaining focus doesn't restart the countdown from the last switch.
+        assert_eq!(mode.sleep_at(s(17), s(15), Unknown, Some(20)), s(25));
+        assert_eq!(mode.sleep_at(s(17), s(15), Unknown, None), s(25));
+        assert_eq!(mode.sleep_at(s(17), s(15), Quick, Some(20)), s(23));
+        // A new background navigation also gets a settling period.
+        assert_eq!(mode.sleep_at(s(50), s(15), Unknown, Some(20)), s(57));
+        // Never postpone a shorter deadline, especially under pressure.
+        assert_eq!(mode.sleep_at(s(50), s(1), Regular(10), Some(20)), s(51));
+        assert_eq!(mode.sleep_at(s(50), s(0), Regular(11), None), s(50));
+        for other in [Mode::Adaptive, Mode::Fast] {
+            assert_eq!(other.sleep_at(s(12), s(90), Quick, Some(20)), s(102));
+        }
+    }
+
+    #[test]
+    fn warm_slot_tracks_switches_but_never_outlives_its_budget() {
+        use ReturnTime::{Quick, Regular, Unknown};
+        let s = Duration::from_secs;
+        let mode = Mode::Economy;
+        assert_eq!(mode.sleep_at(s(10), s(90), Unknown, None), s(18));
+        assert_eq!(mode.sleep_at(s(10), s(90), Quick, None), s(16));
+        assert_eq!(mode.sleep_at(s(10), s(90), Regular(10), None), s(21));
+        assert_eq!(mode.sleep_at(s(10), s(90), Regular(11), None), s(22));
+        let late = Duration::from_millis(10_980);
+        assert_eq!(mode.sleep_at(late, s(6), Regular(11), None), late + s(6));
+        assert_eq!(mode.sleep_at(late, s(90), Unknown, None), late + s(8));
+    }
+
+    #[test]
+    fn economy_bounds_background_work_even_with_only_two_tabs() {
+        for state in [WindowState::Inactive, WindowState::Minimized(5)] {
+            assert_eq!(Mode::Economy.suspend_after(state, 0, false, 2), 15);
+            assert_eq!(Mode::Economy.suspend_after(state, 1, false, 10), 3);
+            assert_eq!(Mode::Economy.suspend_after(state, 0, true, 2), 0);
+        }
+    }
+    #[test]
+    fn crowded_windows_prioritize_return_visits_without_changing_fast_mode() {
+        let wait = |mode: Mode, state, rank, pages| mode.suspend_after(state, rank, false, pages);
+        assert_eq!(wait(Mode::Adaptive, NORMAL, 4, 5), 300);
+        assert_eq!(wait(Mode::Adaptive, NORMAL, 2, 10), 1800);
+        assert_eq!(wait(Mode::Adaptive, NORMAL, 3, 10), 8);
+        assert_eq!(wait(Mode::Adaptive, WindowState::Inactive, 2, 6), 5);
+        assert_eq!(wait(Mode::Adaptive, WindowState::Inactive, 1, 6), 900);
+        assert_eq!(wait(Mode::Economy, NORMAL, 1, 3), 3);
+        assert_eq!(wait(Mode::Fast, NORMAL, 8, 10), 600);
+        for mode in [Mode::Adaptive, Mode::Economy, Mode::Fast] {
+            assert_eq!(mode.suspend_after(NORMAL, 0, true, 10), 0);
+            assert_eq!(wait(mode, WindowState::Minimized(900), 0, 10), 0);
+        }
+    }
+    #[test]
+    fn frequent_tab_outlives_one_off_visits_but_not_forever() {
+        let mut frequent = Usage::new(0);
+        for t in [10, 20, 30, 40] {
+            frequent.visit(t);
+        }
+        let single = Usage::new(50);
+        assert!(frequent.score(55) > single.score(55));
+        assert!(frequent.score(7200) < Usage::new(7200).score(7200));
+        assert!(delay(NORMAL, 0, false) > delay(NORMAL, 4, false));
+    }
+    #[test]
+    fn progressive_minimization() {
+        let slots = |t| warm_slots(WindowState::Minimized(t));
+        assert_eq!([slots(15), slots(60), slots(300), slots(900)], [4, 3, 2, 0]);
+        assert_eq!(delay(WindowState::Minimized(15), 4, false), 0);
+        assert!(delay(WindowState::Minimized(15), 0, false) > 0);
+        assert_eq!(delay(WindowState::Minimized(900), 0, false), 0);
+    }
+    #[test]
+    fn pressure_and_focus_reduce_wait() {
+        assert!(delay(WindowState::Inactive, 4, false) < delay(NORMAL, 4, false));
+        assert_eq!(delay(NORMAL, 0, true), 0);
+    }
+    #[test]
+    fn protected_and_selected_pages_never_sleep() {
+        for (selected, protected, audio) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(!eligible(selected, protected, audio));
+        }
+        assert!(eligible(false, false, false));
+    }
+    #[test]
+    fn focused_time_counts_only_while_active() {
+        let mut a = Usage::new(0);
+        let b = Usage::new(0);
+        a.record(90, 90);
+        assert!(a.score(95) > b.score(95));
+    }
+
+    #[test]
+    fn economy_keeps_one_recent_page_and_performance_keeps_more() {
+        let background = WindowState::Minimized(15);
+        assert!(Mode::Economy.timeout(background, 0, false) > 0);
+        assert_eq!(Mode::Economy.timeout(background, 1, false), 0);
+        assert!(Mode::Fast.timeout(background, 7, false) > 0);
+        assert_eq!(Mode::Fast.timeout(background, 8, false), 0);
+        for mode in [Mode::Economy, Mode::Adaptive, Mode::Fast] {
+            assert_eq!(mode.timeout(background, 0, true), 0);
+            assert_eq!(mode.timeout(WindowState::Minimized(900), 0, false), 0);
+        }
+    }
+}

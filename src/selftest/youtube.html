@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>Fixture</title>
+<script>
+var ytInitialPlayerResponse = {
+  videoDetails: {videoId: 'original'}, streamingData: {formats: [1]},
+  adPlacements: [{}], adSlots: [{}], playerAds: [{}], captions: {track: 'pt'}
+};
+window.beforePlayer = Object.hasOwn(ytInitialPlayerResponse, 'adPlacements');
+window.control = true;
+</script>
+<div id="movie_player" class="html5-video-player"><video></video>
+<button class="ytp-skip-ad-button" disabled>Pular anúncio</button></div>
+<script>
+window.skips = 0;
+document.querySelector('button').onclick = () => ++window.skips;
+async function nextVideo() {
+  const path = '/youtubei/v1/player?prettyPrint=false';
+  const reply = await fetch(path);
+  const json = await reply.clone().json();
+  const binary = JSON.parse(new TextDecoder().decode(await reply.clone().arrayBuffer()));
+  const raw = await reply.text();
+  const text = JSON.parse(raw);
+  const watch = await (await fetch('/watch?v=swap')).json();
+  const sequence = await (await fetch('/youtubei/v1/reel/reel_watch_sequence')).json();
+  const xhr = new XMLHttpRequest();
+  xhr.open('GET',path);
+  xhr.onload = () => {
+    const values = [json, text, binary, watch[0].playerResponse, JSON.parse(xhr.responseText), JSON.parse(xhr.response)];
+    window.result = [raw, xhr.responseText, xhr.response].every(body => !body.includes('"adSlots"')) &&
+      watch[0].comments.adSlots[0] === 'keep' &&
+      sequence.entries.length === 2 && sequence.entries[0].command.reelWatchEndpoint.videoId === 'first' &&
+      sequence.entries[1].command.reelWatchEndpoint.videoId === 'last' &&
+      values.every(x => x.videoDetails.videoId === 'next' && x.streamingData.formats[0] === 1 &&
+       !('adPlacements' in x || 'adSlots' in x || 'playerAds' in x));
+  };
+  xhr.send();
+}
+</script>

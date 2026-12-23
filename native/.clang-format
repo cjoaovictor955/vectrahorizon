@@ -1,0 +1,4 @@
+BasedOnStyle: Microsoft
+ColumnLimit: 110
+# The Windows SDK types must precede GDI+ and the shell's paint helpers.
+SortIncludes: Never
