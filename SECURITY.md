@@ -10,6 +10,33 @@ O verificador web calcula o hash no seu dispositivo e valida o manifesto do cana
 
 Esses controles detectam alterações do arquivo. Não certificam a identidade civil do autor, a ausência de falhas ou a correspondência integral entre o código atual e o instalador anterior. Os testes do GitHub executam o código da revisão indicada. A versão 1.7.2 original foi compilada localmente, antes desta publicação. Você pode revisar o código e compilar sua própria cópia.
 
+## Comparação local da 1.7.2
+
+Em 23/12/2026, uma compilação limpa com Rust 1.100.1, MSVC x64 e o canal oficial foi comparada ao executável instalado pelo MSI. O código de produção corresponde à [primeira publicação das fontes](https://github.com/cjoaovictor955/vectrahorizon/tree/c6f458c5621f9d56bcb687ce5d359c4162213a9b). A correção posterior em `src/updates.rs` afeta apenas um teste compilado com `cfg(test)`.
+
+| Seção | Bytes comparados | Bytes diferentes |
+|---|---:|---:|
+| `.text` | 6.430.208 | 0 |
+| `.rdata` | 2.558.464 | 25 |
+| `.data` | 28.672 | 8 |
+| `.pdata` | 310.784 | 0 |
+| `.rsrc` | 31.744 | 0 |
+| `.reloc` | 58.368 | 0 |
+
+O SHA-256 da seção `.text` de ambos foi `2B06121ABE4090826BDE46481623074AAAB6ADE3D2EDF2CB5ADCA2539A2A3384`. O código de máquina nessa seção coincidiu. As duas seções de dados divergiram. A causa de cada diferença não foi demonstrada. Os cabeçalhos e a tabela de certificados ficam fora dessa comparação. Esses resultados não demonstram uma compilação idêntica byte a byte nem uma auditoria de segurança independente.
+
+Para consultar os hashes das seções no seu PC, use o PowerShell 7.4 ou superior na raiz do repositório. O [script](tools/comparar_secoes.ps1) só lê os arquivos. A ferramenta de compilação, o SDK e os caminhos podem influenciar o resultado.
+
+```powershell
+$env:VECTRA_UPDATE_URL = 'https://cjoaovictor955.github.io/vectrahorizon-updates/'
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+cargo build --locked --release
+if ($LASTEXITCODE) { throw 'Falha na compilação' }
+./tools/comparar_secoes.ps1 -Compilado '.\target\release\VectraHorizon.exe' -Instalado "$env:LOCALAPPDATA\Programs\VectraHorizon\VectraHorizon.exe" | Format-List
+```
+
+**Testes locais.** Com a correção do ensaio de retomada, passaram 243 testes Rust na configuração padrão, 237 com todas as funcionalidades e 22 em JavaScript. O PowerShell aceitou o MSI publicado e rejeitou uma cópia de mesmo tamanho com um byte modificado. O verificador web rejeitou o MSI alterado e uma cópia adulterada do manifesto. Consulte o estado das execuções remotas no [GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions). Os números acima são da máquina de desenvolvimento.
+
 ## Quando o navegador se conecta
 
 | Recurso | Destino e código |

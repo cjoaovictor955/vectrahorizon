@@ -8,7 +8,7 @@ Criei o VectraHorizon para ter um navegador minimalista que consuma pouco no meu
 
 - [Código do navegador](src/) e [interface nativa](native/). Veja como o [VectraFlux](src/policy.rs) decide suspender uma aba, como o [AdBlock](src/shields.rs) avalia pedidos e como os [downloads](src/downloads.rs) são tratados.
 - [Segurança e privacidade](SECURITY.md). Confira as conexões externas, a chave pública e os limites das verificações.
-- [Testes públicos](https://github.com/cjoaovictor955/vectrahorizon/actions) e [dependências fixadas](Cargo.lock). O código do instalador fica em [tools/empacotar.ps1](tools/empacotar.ps1).
+- [Resultados locais e comparação do executável](SECURITY.md#comparação-local-da-172), [execuções no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions) e [dependências fixadas](Cargo.lock). O código do instalador fica em [tools/empacotar.ps1](tools/empacotar.ps1).
 - [Canal de distribuição](https://github.com/cjoaovictor955/vectrahorizon-updates). O GitHub hospeda os instaladores, o site e os laboratórios de teste.
 
 ## Conferir o download
@@ -35,6 +35,8 @@ node --test tools/testar_classes.cjs tools/testar_cold.cjs src/audio/volume.test
 ```
 
 O executável fica em `target\release\VectraHorizon.exe`, salvo se `CARGO_TARGET_DIR` indicar outro destino. A compilação local não recebe um canal embutido por padrão. Para reproduzir a configuração de distribuição, defina `$env:VECTRA_UPDATE_URL = 'https://cjoaovictor955.github.io/vectrahorizon-updates/'` antes de compilar. Uma configuração local em `canal.txt` pode prevalecer.
+
+O MSI em `distribuicao/` é uma cópia do pacote publicado, usada como entrada no teste de retomada de atualização sem rede. O teste lê o pacote e nunca o executa.
 
 A opção `dev-mcp` habilita a automação de desenvolvimento. Para navegar, use a compilação padrão. Tanto o navegador instalado quanto cópias comuns podem acessar o mesmo perfil. Para testar sem seus dados, use outra conta de teste do Windows.
 
