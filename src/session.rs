@@ -78,9 +78,57 @@ pub(super) fn set_enabled(dir: &Path, enabled: bool) -> Result<()> {
 // Indexes and the optional pinned prefix count only persisted public tabs.
 // Keep the original tuple shapes for sessions without pins.
 pub(super) type Entry<T> = (T, bool, bool, bool);
+// OAuth responses can carry short-lived credentials in either component.
+// Apply the same policy when reading sessions created by older versions.
+fn restorable(raw: &str) -> bool {
+    if raw.len() > 16384 {
+        return false;
+    }
+    let Ok(url) = address::web_url(raw) else {
+        return false;
+    };
+    let sensitive = |key: &str| {
+        [
+            "access_token",
+            "id_token",
+            "refresh_token",
+            "token",
+            "password",
+            "reset_token",
+            "api_key",
+            "client_secret",
+            "assertion",
+            "SAMLResponse",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+    };
+    let fragment_params = url
+        .fragment()
+        .and_then(|s| s.split_once('?').map(|(_, params)| params));
+    for fields in [url.query(), url.fragment(), fragment_params]
+        .into_iter()
+        .flatten()
+    {
+        let mut code = false;
+        let mut context = false;
+        for (key, _) in url::form_urlencoded::parse(fields.as_bytes()) {
+            if sensitive(&key) {
+                return false;
+            }
+            code |= key.eq_ignore_ascii_case("code");
+            context |= key.eq_ignore_ascii_case("state") || key.eq_ignore_ascii_case("iss");
+        }
+        if code && context {
+            return false;
+        }
+    }
+    true
+}
+
 fn entry(t: &Tab) -> Option<Entry<&str>> {
     let raw = t.public_address()?;
-    if !raw.is_empty() && (raw.len() > 16384 || !address::allowed(raw)) {
+    if !raw.is_empty() && !restorable(raw) {
         return None;
     }
     let full = t.restore_full || (t.queued.is_none() && t.reader.is_none());
@@ -221,7 +269,7 @@ fn restore(id: u64, now: u64, (raw, reading, full, protected): Entry<String>) ->
         t.title = "Leitura".into();
     }
     if !raw.is_empty() {
-        if raw.len() > 16384 || !address::allowed(&raw) {
+        if !restorable(&raw) {
             return Err("Endereço inválido".into());
         }
         let url = if reading {
@@ -339,6 +387,23 @@ mod tests {
         fs::remove_dir(dir)?;
         result
     }
+    #[test]
+    fn credentials_never_enter_the_session_or_reopen() {
+        for suffix in [
+            "?code=a&state=b",
+            "#access%5Ftoken=a",
+            "#/route?ID_TOKEN=b",
+            "?SAMLResponse=x",
+            "?token=x?y",
+        ] {
+            let mut t = Tab::new(1, 0, false);
+            t.url = format!("https://example.org/{suffix}");
+            assert!(entry(&t).is_none());
+            assert!(restore(1, 0, (t.url, false, true, false)).is_err());
+        }
+        assert!(restorable("https://example.org/?code=pt#intro"));
+    }
+
     #[test]
     fn pinned_prefix_survives_restore_and_excludes_groups() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vh-{:032x}", u128::from(GUID::new()?)));

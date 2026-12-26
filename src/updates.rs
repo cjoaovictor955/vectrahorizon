@@ -510,10 +510,10 @@ mod tests {
         fs::create_dir(&dir)?;
         // Use the distributed pair. Archived releases are not required for a clean checkout.
         let manifest = fs::read("distribuicao/latest.vhu")?;
-        let name = "VectraHorizon-1.8.0-x64.msi";
+        let name = "VectraHorizon-1.8.1-x64.msi";
         let path = dir.join(name);
         fs::write(&path, b"interrupted")?;
-        let release = check(&dir, "https://updates.test", "1.7.2", |address, limit| {
+        let release = check(&dir, "https://updates.test", "1.8.0", |address, limit| {
             if address.ends_with("/latest.vhu") {
                 return Ok(manifest.clone());
             }
@@ -525,43 +525,43 @@ mod tests {
         .unwrap();
         assert!(fs::write(&path, b"tamper").is_err());
         drop(release);
-        assert_eq!(cached(&dir, "1.7.2")?.unwrap().number, "1.8.0");
+        assert_eq!(cached(&dir, "1.8.0")?.unwrap().number, "1.8.1");
         let offline = refresh(
             &dir,
             "https://updates.test",
-            "1.7.2",
+            "1.8.0",
             Trigger::Startup,
             |_, _| Err("offline".into()),
         )?;
-        assert_eq!(offline.unwrap().number, "1.8.0");
+        assert_eq!(offline.unwrap().number, "1.8.1");
         assert!(!dir.join("last-check").exists());
         assert!(dir.join("status.txt").exists());
         let refreshed = refresh(
             &dir,
             "https://updates.test",
-            "1.7.2",
+            "1.8.0",
             Trigger::Startup,
             |url, _| {
                 assert!(url.ends_with("/latest.vhu"));
                 Ok(manifest.clone())
             },
         )?;
-        assert_eq!(refreshed.unwrap().number, "1.8.0");
+        assert_eq!(refreshed.unwrap().number, "1.8.1");
         assert!(!dir.join("status.txt").exists());
         let recent = refresh(
             &dir,
             "https://updates.test",
-            "1.7.2",
+            "1.8.0",
             Trigger::Startup,
             |_, _| panic!("unexpected network"),
         )?;
-        assert_eq!(recent.unwrap().number, "1.8.0");
+        assert_eq!(recent.unwrap().number, "1.8.1");
         fs::remove_file(dir.join("last-check"))?;
-        assert!(cached(&dir, "1.8.0")?.is_none());
+        assert!(cached(&dir, "1.8.1")?.is_none());
         fs::write(&path, b"truncated")?;
-        assert!(cached(&dir, "1.7.2").is_err());
+        assert!(cached(&dir, "1.8.0").is_err());
         fs::write(dir.join("ready.vhu"), b"invalid")?;
-        assert!(cached(&dir, "1.7.2").is_err());
+        assert!(cached(&dir, "1.8.0").is_err());
         fs::remove_file(path)?;
         fs::remove_file(dir.join("ready.vhu"))?;
         fs::remove_dir(dir)?;

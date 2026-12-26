@@ -183,13 +183,30 @@ pub fn classify(name: &str) -> FileKind {
         "xlsm",
         "pptm",
         "dotm",
+        "application",
+        "diagcab",
+        "settingcontent-ms",
+        "library-ms",
+        "search-ms",
+        "searchconnector-ms",
+        "wsc",
+        "xbap",
+        "vsto",
+        "xltm",
+        "potm",
+        "ppsm",
+        "xla",
+        "pyw",
+        "py",
+        "psc1",
+        "ps1xml",
     ];
     if !CODE.iter().any(|s| s.eq_ignore_ascii_case(ext)) {
         return FileKind::Ordinary;
     }
     // Explicit embeddings, overrides and isolates can reorder the displayed
     // suffix. Ordinary RTL letters do not imply an attempt to disguise a file.
-    if stem.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+    if stem.contains(|c| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
         return FileKind::Disguised;
     }
     const DECOYS: &[&str] = &[
@@ -218,7 +235,15 @@ pub fn classify(name: &str) -> FileKind {
                 ) {
                     continue;
                 }
-                if !c.is_ascii() || len == normalized.len() {
+                if len == normalized.len() {
+                    return false;
+                }
+                if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                    normalized[len] = (c as u32 - 0xfee0) as u8;
+                    len += 1;
+                    continue;
+                }
+                if !c.is_ascii() {
                     return false;
                 }
                 normalized[len] = c as u8;
@@ -288,6 +313,21 @@ mod tests {
         ] {
             assert!(insecure(&Url::parse(name).unwrap()), "{name}");
         }
+    }
+
+    #[test]
+    fn document_decoys_and_program_policy_are_independent() {
+        for name in [
+            "recibo.Ｐｄｆ.application",
+            "imagem.jpg.PYW",
+            "a\u{200f}.xltm",
+            "nota.pdf.search-ms",
+        ] {
+            assert!(reason(DISGUISED, false, classify(name)).is_some());
+        }
+        assert!(reason(DISGUISED, false, classify("projeto.py")).is_none());
+        assert!(reason(PROGRAMS, false, classify("projeto.py")).is_some());
+        assert!(reason(PROGRAMS, false, classify("projeto.py.txt")).is_none());
     }
 
     #[test]

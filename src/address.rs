@@ -2,7 +2,12 @@ use url::Url;
 
 pub(crate) fn web_url(raw: &str) -> Result<Url, ()> {
     let (_, authority) = raw.split_once("://").ok_or(())?;
-    if authority.starts_with(['/', '\\']) {
+    let host = authority.split(['/', '?', '#']).next().ok_or(())?;
+    if host.is_empty()
+        || host.contains(['@', '\\'])
+        || host.contains(char::is_whitespace)
+        || raw.chars().any(char::is_control)
+    {
         return Err(());
     }
     let url = Url::parse(raw).map_err(|_| ())?;
@@ -81,6 +86,18 @@ pub fn resolve(text: &str) -> Result<Url, ()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strict_authority_does_not_restrict_paths() {
+        for input in [
+            "https://@example.org",
+            "https://example.org\\post",
+            "https://exa\nmple.org",
+        ] {
+            assert!(super::web_url(input).is_err());
+        }
+        assert!(super::web_url("https://example.org/@user?q=um dois").is_ok());
+    }
+
     use super::*;
     #[test]
     fn drops_require_one_explicit_web_address_and_preserve_private_https() {

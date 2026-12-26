@@ -2,9 +2,9 @@
 
 ## O que é verificável
 
-A [versão 1.8.0](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.0/VectraHorizon-1.8.0-x64.msi) tem 3.514.368 bytes. Seu SHA-256 é `DACD8B59BE4C896BB04FF351849DE6E8180A7A7064AD1EB0FDD42AA62A1EC926`.
+A [versão 1.8.1](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.1/VectraHorizon-1.8.1-x64.msi) tem 3.510.272 bytes. Seu SHA-256 é `47D683EFD39850398455276ADC6DD31D0613BA1EF3130A1F60C82ED29C49D1F1`.
 
-O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [manifesto da 1.8.0](distribuicao/1.8.0.vhu) com a [chave pública](src/update-key.blob) que o [atualizador incorpora](src/updates.rs) e verifica a assinatura Authenticode do MSI. O certificado de assinatura do MSI tem impressão SHA-256 `24A5109461D971A27BF78A24920EE5D8FCED186A2A032EE8543B9847D5742967`. A verificação local admite a raiz autoassinada esperada, sem alterar a confiança do sistema.
+O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [manifesto da 1.8.1](distribuicao/1.8.1.vhu) com a [chave pública](src/update-key.blob) que o [atualizador incorpora](src/updates.rs) e verifica a assinatura Authenticode do MSI. O certificado de assinatura do MSI tem impressão SHA-256 `24A5109461D971A27BF78A24920EE5D8FCED186A2A032EE8543B9847D5742967`. A verificação local admite a raiz autoassinada esperada, sem alterar a confiança do sistema.
 
 O verificador web calcula o hash no seu dispositivo e valida o manifesto do canal atual. O PowerShell verifica também o certificado do Windows. Confira o código e compare a chave com uma cópia que você já conheça. Se o mesmo servidor fornecer o arquivo e o verificador, o resultado depende também da confiança nesse servidor.
 
@@ -52,3 +52,10 @@ O WebView2 e os recursos de proteção do Windows podem fazer conexões própria
 ## Relatar problemas
 
 Para um erro sem dados sensíveis, [abra uma issue](https://github.com/cjoaovictor955/vectrahorizon/issues). Informe versão, passos mínimos e resultado esperado. Não publique dados de perfil, endereços privados, cookies, chaves ou detalhes que exponham outras pessoas.
+
+
+## Limites da proteção na 1.8.1
+
+O navegador recusa autoridades HTTP ambíguas e ignora na restauração e nas abas recém-fechadas parâmetros conhecidos como access_token, id_token e code com state. Isso não cobre segredos arbitrários, favoritos salvos manualmente, cookies do site ou registros anteriores. A classificação do nome do download não examina o conteúdo. Mantenha o antivírus e o WebView2 atualizados.
+
+O portal e os laboratórios são estáticos. O portal limita as respostas dos gráficos e restringe scripts por CSP. A hospedagem controla o tráfego que chega ao servidor. Para proteger sua conta GitHub, use autenticação em dois fatores e mantenha as chaves de assinatura separadas das credenciais de publicação.
