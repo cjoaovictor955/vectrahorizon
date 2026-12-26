@@ -8,9 +8,23 @@ O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [ma
 
 O verificador web calcula o hash no seu dispositivo e valida o manifesto do canal atual. O PowerShell verifica também o certificado do Windows. Confira o código e compare a chave com uma cópia que você já conheça. Se o mesmo servidor fornecer o arquivo e o verificador, o resultado depende também da confiança nesse servidor.
 
-Esses controles detectam alterações do arquivo. Não certificam a identidade civil do autor, a ausência de falhas ou a correspondência integral entre o código atual e o instalador publicado. Os testes do GitHub executam o código da revisão indicada. A versão 1.7.2 original foi compilada localmente, antes desta publicação. Você pode revisar o código e compilar sua própria cópia.
+Esses controles detectam alterações do arquivo. Não certificam a identidade civil do autor, a ausência de falhas ou a correspondência integral entre o código atual e o instalador publicado. Os testes do GitHub executam o código da revisão indicada. Você pode revisar o código e compilar sua própria cópia.
+
+## Testes da 1.8.1
+
+Na [revisão publicada](https://github.com/cjoaovictor955/vectrahorizon/tree/v1.8.1), os testes locais terminaram sem falhas ou casos ignorados.
+
+| Suíte | Aprovados |
+|---|---:|
+| Rust em produção | 261 |
+| Rust com todas as funcionalidades | 255 |
+| JavaScript e WebAssembly | 25 |
+
+As duas configurações Rust compartilham casos. São 541 execuções, com repetições. A validação local incluiu o verificador do PowerShell e o do site. Ambos aceitaram o MSI original e rejeitaram uma cópia com um byte alterado. A [execução no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions/runs/51973397266) registra as verificações do Windows e do pacote.
 
 ## Comparação local da 1.7.2
+
+**Registro histórico.** Esta comparação de seções do executável vale apenas para a 1.7.2. Ela não foi repetida para a 1.8.1.
 
 Em 23/12/2026, uma compilação limpa com Rust 1.100.1, MSVC x64 e o canal oficial foi comparada ao executável instalado pelo MSI. O código de produção corresponde à [primeira publicação das fontes](https://github.com/cjoaovictor955/vectrahorizon/tree/c6f458c5621f9d56bcb687ce5d359c4162213a9b). A correção posterior em `src/updates.rs` afeta apenas um teste compilado com `cfg(test)`.
 
@@ -35,7 +49,7 @@ if ($LASTEXITCODE) { throw 'Falha na compilação' }
 ./tools/comparar_secoes.ps1 -Compilado '.\target\release\VectraHorizon.exe' -Instalado "$env:LOCALAPPDATA\Programs\VectraHorizon\VectraHorizon.exe" | Format-List
 ```
 
-**Testes locais.** Com a correção do ensaio de retomada, passaram 243 testes Rust na configuração padrão, 237 com todas as funcionalidades e 22 em JavaScript. O PowerShell aceitou o MSI publicado e rejeitou uma cópia de mesmo tamanho com um byte modificado. O verificador web rejeitou o MSI alterado e uma cópia adulterada do manifesto. Consulte o estado das execuções remotas no [GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions). Os números acima são da máquina de desenvolvimento.
+**Testes locais da 1.7.2.** Com a correção do ensaio de retomada, passaram 243 testes Rust na configuração padrão, 237 com todas as funcionalidades e 22 em JavaScript. O PowerShell aceitou o MSI publicado e rejeitou uma cópia de mesmo tamanho com um byte modificado. O verificador web rejeitou o MSI alterado e uma cópia adulterada do manifesto. Consulte o estado das execuções remotas no [GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions). Os números acima são da máquina de desenvolvimento.
 
 ## Quando o navegador se conecta
 
@@ -56,6 +70,6 @@ Para um erro sem dados sensíveis, [abra uma issue](https://github.com/cjoaovict
 
 ## Limites da proteção na 1.8.1
 
-O navegador recusa autoridades HTTP ambíguas e ignora na restauração e nas abas recém-fechadas parâmetros conhecidos como access_token, id_token e code com state. Isso não cobre segredos arbitrários, favoritos salvos manualmente, cookies do site ou registros anteriores. A classificação do nome do download não examina o conteúdo. Mantenha o antivírus e o WebView2 atualizados.
+O navegador recusa endereços HTTP e HTTPS com identificação ambígua do servidor. Ao salvar ou restaurar abas e ao registrar abas recém-fechadas, descarta links com parâmetros conhecidos como `access_token`, `id_token` ou `code` acompanhado de `state`. Isso não cobre segredos arbitrários, favoritos salvos manualmente, cookies do site ou registros anteriores. A classificação do nome do download não examina o conteúdo. Mantenha o antivírus e o WebView2 atualizados.
 
 O portal e os laboratórios são estáticos. O portal limita as respostas dos gráficos e restringe scripts por CSP. A hospedagem controla o tráfego que chega ao servidor. Para proteger sua conta GitHub, use autenticação em dois fatores e mantenha as chaves de assinatura separadas das credenciais de publicação.

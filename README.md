@@ -10,8 +10,14 @@ A 1.8.1 amplia o reconhecimento de downloads disfarçados e evita reabrir links 
 
 - [Código do navegador](src/) e [interface nativa](native/). Veja como o [VectraFlux](src/policy.rs) decide suspender uma aba, como o [AdBlock](src/shields.rs) avalia pedidos e como os [downloads](src/downloads.rs) são tratados.
 - [Segurança e privacidade](SECURITY.md). Confira as conexões externas, a chave pública e os limites das verificações.
-- [Resultados locais e comparação do executável](SECURITY.md#comparação-local-da-172), [execuções no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions) e [dependências fixadas](Cargo.lock). O código do instalador fica em [tools/empacotar.ps1](tools/empacotar.ps1).
+- [Testes da 1.8.1](SECURITY.md#testes-da-181), [comparação histórica do executável da 1.7.2](SECURITY.md#comparação-local-da-172), [execuções no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions) e [dependências fixadas](Cargo.lock). O código do instalador fica em [tools/empacotar.ps1](tools/empacotar.ps1).
 - [Canal de distribuição](https://github.com/cjoaovictor955/vectrahorizon-updates). O GitHub hospeda os instaladores, o site e os laboratórios de teste.
+
+## Linguagens do navegador
+
+Rust concentra a lógica das abas, da navegação e das proteções. C++ implementa a interface nativa do Windows. JavaScript integra recursos às páginas, WebAssembly auxilia o filtro de anúncios e PowerShell prepara e verifica o instalador. Os testes também usam HTML.
+
+A [distribuição por linguagem](https://api.github.com/repos/cjoaovictor955/vectrahorizon/languages) mede bytes de código neste repositório. O WebView2 é um componente externo. O [site e os laboratórios](https://github.com/cjoaovictor955/vectrahorizon-updates) têm estatísticas próprias.
 
 ## Conferir o download
 
@@ -37,6 +43,8 @@ node --test tools/testar_classes.cjs tools/testar_cold.cjs src/audio/volume.test
 ```
 
 O executável fica em `target\release\VectraHorizon.exe`, salvo se `CARGO_TARGET_DIR` indicar outro destino. A compilação local não recebe um canal embutido por padrão. Para reproduzir a configuração de distribuição, defina `$env:VECTRA_UPDATE_URL = 'https://cjoaovictor955.github.io/vectrahorizon-updates/'` antes de compilar. Uma configuração local em `canal.txt` pode prevalecer.
+
+Os manifestos e o instalador de versões anteriores preservados aqui ficam em [distribuicao/historico/](distribuicao/historico/). Para baixar versões anteriores, consulte o [índice de distribuição](https://github.com/cjoaovictor955/vectrahorizon-updates/tree/main/versoes).
 
 O MSI em `distribuicao/` é uma cópia do pacote publicado, usada como entrada no teste de retomada de atualização sem rede. O teste lê o pacote e nunca o executa.
 
