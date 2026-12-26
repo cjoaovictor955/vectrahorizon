@@ -2,8 +2,11 @@
 // The floating surface is a sibling of the toolbar and the WebView.
 namespace panel_design
 {
-constexpr art::C panel = 0xff11192d, card = 0xff192540, edge = 0xff364a70;
-constexpr art::C lilac = 0xffd2baff, mint = 0xff8ce7cc;
+constexpr art::C panel = 0xff10182b, card = 0xff18243c, edge = 0xff324663;
+constexpr art::C ice = 0xffabd4ff, lilac = 0xffd2c1ff, mint = 0xff8ce7cc;
+
+// Negative actions belong to the flyout only, never to the Rust command table.
+constexpr int newer = -1, older = -2;
 
 // A light outline separated by a dark gap stays visible on a selected option.
 void focusRing(Canvas &c, float x, float y, float w, float h, float radius)
@@ -32,20 +35,20 @@ std::wstring fileSuffix(const std::wstring &name)
     return text;
 }
 
-constexpr float cardHeight = 132, footer = 38;
+constexpr float cardHeight = 120, footer = 42;
 float top(float height)
 {
     return height < 580 ? 57.f : 82.f;
 }
 constexpr float listTop()
 {
-    return 111;
+    return 84;
 }
 float downloadHeight(size_t count)
 {
     if (!count)
-        return 211.f;
-    return listTop() + float(std::min<size_t>(count, 3)) * cardHeight + (count > 3 ? footer : 2.f);
+        return 174.f;
+    return listTop() + float(std::min<size_t>(count, 3)) * cardHeight + (count > 3 ? footer : 6.f);
 }
 int visible(float height, int count)
 {
@@ -148,8 +151,12 @@ void Shell::drawSheet(Canvas &c)
             }
     }
     sheetHits.clear();
-    c.box(.5f, .5f, sheetWidth - 1, sheetHeight - 1, 11, panel_design::panel, 0xff52678b);
+    c.box(.5f, .5f, sheetWidth - 1, sheetHeight - 1, 11, panel_design::panel, 0xff52698b);
     panels(c);
+    // A state change may remove a control, e.g. the last scroll button.
+    if (keyFocus && std::none_of(sheetHits.begin(), sheetHits.end(),
+                                 [&](const Hit &hit) { return hit.action == keyFocus; }))
+        keyFocus = 0;
 }
 int Shell::maxScroll() const
 {
@@ -186,11 +193,10 @@ void Shell::cycle(bool previous)
     for (auto i = items.begin(); i != items.end(); ++i)
     {
         const int a = i->action;
-        if ((!floating() && i->y < 43) ||
-            (a != Unlock && a != Cancel && a != Toggle && a != UpdateLists && a != ClearDownloads &&
-             a != PrivacyStatement && a != PrivacyInfo && a != Private && a != Settings && page != 6 &&
-             a != Destination && (a < ConfirmFile || a > ToDesktop) && (a < DnsApp || a > DnsRefresh) &&
-             a < Primary))
+        // The flyout contains only enabled controls. On the main panel skip
+        // toolbar actions while navigating the lock or private save screen.
+        if (!floating() && (i->y < 43 || (a != Unlock && a != Cancel && a != Destination &&
+                                          (a < ConfirmFile || a > ToDesktop))))
             continue;
         if (first == items.end())
             first = i;
@@ -213,7 +219,12 @@ void Shell::cycle(bool previous)
 }
 void Shell::activate(int action)
 {
-    if (action >= Primary)
+    if (action == panel_design::newer || action == panel_design::older)
+    {
+        const int distance = panel_design::visible(sheetHeight, int(rows.size()));
+        step(action == panel_design::newer ? -distance : distance);
+    }
+    else if (action >= Primary)
     {
         auto id = target(action);
         if (id && !locked && page == 1)
@@ -224,6 +235,8 @@ void Shell::activate(int action)
         toggleMotion();
         InvalidateRect(sheet, nullptr, FALSE);
     }
+    else if (action == HomeTabs && home && !page && !locked && !privacy() && !reader())
+        vh_action(ListTabs);
     else if (action == Destination && destination)
         SetFocus(destination);
     else if (action)
@@ -241,20 +254,26 @@ void Shell::chip(Canvas &c, float bx, float by, float bw, const wchar_t *text, i
     const bool selected = accent && (privateOption || (action >= Economy && action <= Fast) ||
                                      action == DnsApp || action == DnsWindows);
     const bool toggle = action == RestoreTabs || action == ToggleMotion;
-    const auto highlight = privateOption || action == Private ? panel_design::lilac : 0xff9fc6ff;
-    const auto fill = accent && !toggle ? (hot ? 0xffd7e5ff : highlight) : hot ? 0xff33486f : 0xff202d49;
-    const auto ink = accent ? (toggle ? panel_design::mint : 0xff0d1932) : art::white;
+    const auto highlight = privateOption || action == Private ? panel_design::lilac : panel_design::ice;
+    const auto fill = accent && !toggle ? (hot ? 0xffe0ecff : highlight) : hot ? 0xff32496a : 0xff1d2b45;
+    const auto ink = accent && !toggle ? 0xff0d1932 : art::white;
     if (focus)
         panel_design::focusRing(c, bx, by, bw, 32, 8);
-    c.box(bx, by, bw, 32, 8, fill, accent && !toggle ? 0 : (hot ? 0xff94b6f0 : 0xff465a7f));
+    c.box(bx, by, bw, 32, 8, fill, accent && !toggle ? 0 : (hot ? 0xff94b6f0 : 0xff415777));
+    if (toggle)
+    {
+        const float track = bx + bw - 42;
+        c.box(track, by + 8, 30, 16, 8, accent ? panel_design::mint : 0xff657592);
+        c.dot(track + (accent ? 22 : 8), by + 16, 5.5f, accent ? 0xff11323a : art::white);
+    }
     if (selected)
     {
         c.line(bx + 10, by + 16, bx + 13, by + 19, ink, 1.8f);
         c.line(bx + 13, by + 19, bx + 19, by + 12, ink, 1.8f);
     }
     const float inset = selected ? 18.f : 0.f;
-    c.label(text, bx + 2 + inset, by - 1, bw - 4 - inset, 32, 13, ink, false, true,
-            accent ? L"Segoe UI Semibold" : L"Segoe UI");
+    c.label(text, bx + (toggle ? 10 : 2 + inset), by - 1, bw - (toggle ? 56 : 4 + inset), 32, 13, ink,
+            false, !toggle, accent && !toggle ? L"Segoe UI Semibold" : L"Segoe UI");
     (inside ? sheetHits : hits).push_back({bx, by, bw, 32, action, id});
 }
 void Shell::dnsPanel(Canvas &c)
@@ -262,19 +281,24 @@ void Shell::dnsPanel(Canvas &c)
     using namespace art;
     const float area = sheetWidth - 36, left = 18, right = left + area;
     const float top = 12;
-    constexpr float tabsY = 55, note = 91, list = 136, stride = 40, row = 36;
+    constexpr float tabsY = 55, note = 91, list = 136;
+    // Keep the warning and the confirmation below the last provider even
+    // at minimum height with a full web toolbar.
+    const float stride = std::clamp((sheetHeight - list - (dnsWindows ? 79 : 58)) / 4, 34.f, 40.f);
+    const float row = stride - 5;
     constexpr C mint = 0xff88e7d0, amber = 0xffffcf90;
     c.globe(left + 10, top + 19, blue);
     c.label(L"Escolher DNS", left + 30, top, area - 112, 38, 21, white, true, false);
     chip(c, right - 72, top + 3, 72, L"Fechar", Cancel);
-    chip(c, left, tabsY, 136, L"VectraHorizon", DnsApp, !dnsWindows);
+    const float scopeWidth = (area - 122) / 2;
+    chip(c, left, tabsY, scopeWidth, L"VectraHorizon", DnsApp, !dnsWindows);
     if (!privacy())
-        chip(c, left + 143, tabsY, 108, L"Windows", DnsWindows, dnsWindows);
+        chip(c, left + scopeWidth + 8, tabsY, scopeWidth, L"Windows", DnsWindows, dnsWindows);
     if (dnsWindows && dnsConfirmation < 0)
         chip(c, right - 106, tabsY, 106, L"Atualizar", DnsRefresh);
     c.label(dnsStatus.c_str(), left, note, area, 22, 14, dnsWindows || dnsWaiting ? amber : mint, true,
             false);
-    c.label(dnsDetails.c_str(), left, note + 21, area, 22, 12, 0xffc5cfe3, false, false);
+    c.label(dnsDetails.c_str(), left, note + 21, area, 22, 13, 0xffc5cfe3, false, false);
     const std::array<const wchar_t *, 4> names{dnsWindows ? L"Automático (DHCP)" : L"Usar DNS do Windows",
                                                L"Google", L"Cloudflare", L"Cloudflare Security"};
     const std::array<const wchar_t *, 4> ips{dnsWindows ? L"Remover DNS manual" : L"Padrão da conexão",
@@ -293,7 +317,7 @@ void Shell::dnsPanel(Canvas &c)
         c.label(L"O DNS manual anterior não será restaurado sozinho.", left + 16, list + 121, area - 32, 22,
                 13, 0xffffe4cc, false, false);
         // A second click on a provider must not hit the confirmation button.
-        const float actions = list + 193;
+        const float actions = std::clamp(sheetHeight - 44, list + 186, list + 193);
         c.label(L"O Windows pode pedir permissão de administrador.", left, list + 162, area, 23, 13, muted,
                 false, false);
         chip(c, left, actions, 112, L"Cancelar", DnsCancel);
@@ -317,18 +341,19 @@ void Shell::dnsPanel(Canvas &c)
         c.dot(left + 24, center, 6.3f, fill);
         if (selected)
             c.dot(left + 24, center, 4, mint);
-        const float divider = right - 171;
+        const float divider = right - 166;
         c.label(names[idx], left + 45, y0, divider - left - 51, row, 14,
                 !dnsEnabled ? muted
                 : selected  ? mint
                             : white,
                 selected, false);
-        c.label(ips[idx], divider, y0, right - divider - 8, row, 14, dnsEnabled ? 0xffc3d5f3 : muted);
+        c.label(ips[idx], divider, y0, right - divider - 16, row, 13,
+                dnsEnabled ? 0xffc3d5f3 : muted, false, false, L"Segoe UI", true);
         if (dnsEnabled)
             sheetHits.push_back({left, y0, area, row, action});
     }
     const float info = std::min(list + 4 * stride + 2, sheetHeight - (dnsWindows ? 71 : 49));
-    c.label(L"Security filtra domínios de malware e phishing.", left, info, area, 22, 13, 0xffd2dbed, false,
+    c.label(L"Cloudflare Security filtra domínios de malware e phishing.", left, info, area, 22, 13, 0xffd2dbed, false,
             false);
     c.label(dnsWindows         ? L"IPv4 da conexão ativa. Pode afetar todos os aplicativos."
             : dnsSelected == 0 ? L"O navegador segue o DNS configurado no Windows."
@@ -349,60 +374,71 @@ void Shell::panels(Canvas &c)
     const auto accent = privacy() ? 0xffd0b6ff : blue;
     if (page == 6)
     {
-        c.label(L"Configurações", left, 8, area - 218, 40, 21, white, true, false);
+        for (int i = 0; i < 3; ++i)
+        {
+            const float center = 22.f + 6 * i, knob = left + (i == 1 ? 14 : 6);
+            c.line(left + 2, center, left + 18, center, panel_design::ice, 1.5f);
+            c.dot(knob, center, 2.7f, panel_design::ice);
+            c.dot(knob, center, 1.2f, panel_design::panel);
+        }
+        c.label(L"Configurações", left + 28, 8, area - 240, 40, 21, white, true, false);
         if (!privacy() && !site[0])
-            chip(c, right - 204, 12, 120, L"Personalizar", Customize, true);
+            chip(c, right - 204, 12, 120, L"Personalizar", Customize);
         chip(c, right - 76, 12, 76, L"Fechar", Cancel);
         // A window created on a higher-DPI monitor can start below its logical minimum.
-        const bool shortPanel = sheetHeight < (showUpdateCheck() ? 410.f : 366.f);
+        const bool shortPanel = sheetHeight < (showUpdateCheck() ? 364.f : 326.f);
+        const bool dense = sheetHeight < (showUpdateCheck() ? 410.f : 366.f);
         const float x0 = left + (shortPanel ? 105.f : 13.f), inner = area - 26;
         const float part = (right - x0 - (shortPanel ? 12.f : 25.f)) / 3;
         const float step = shortPanel ? std::clamp((sheetHeight - 58) / (showUpdateCheck() ? 5 : 4), 39.f, 55.f)
-                                      : 44.f;
-        const float modeTop = shortPanel ? 12 + step : 88.f;
-        const float levelTop = shortPanel ? modeTop + step : 206.f;
+                                      : dense ? 38.f : 44.f;
+        const float modeTop = shortPanel ? 12 + step : dense ? 84.f : 88.f;
+        const float privateTop = dense ? 152.f : 162.f;
+        const float levelTop = shortPanel ? modeTop + step : privateTop + (dense ? 38.f : 44.f);
         if (shortPanel)
             c.label(L"VectraFlux", left, modeTop, 99, 32, 14, white, true, false);
         else
         {
-            c.box(left, 52, area, 102, 13, panel_design::card, panel_design::edge);
-            c.gauge(x0 + 10, 72, mode);
-            c.label(L"VectraFlux 2.0", x0 + 29, 58, inner - 150, 28, 16, white, true, false);
-            c.label(L"Nesta sessão", right - 128, 59, 115, 26, 13, 0xffc1d4fa, false, false, L"Segoe UI", true);
-            c.label(mode == 0   ? L"Suspende ou libera abas inativas para reduzir o uso de memória."
+            c.box(left, 52, area, dense ? 94.f : 102.f, 12, panel_design::card, panel_design::edge);
+            c.gauge(x0 + 10, modeTop - 16, mode);
+            c.label(L"VectraFlux 3.0", x0 + 29, modeTop - 30, inner - 150, 28, 16, white, true, false);
+            c.label(L"Nesta sessão", right - 128, modeTop - 29, 115, 26, 13, 0xffc1d4fa, false, false,
+                    L"Segoe UI", true);
+            c.label(mode == 0   ? L"Suspende ou libera abas inativas para poupar memória."
                     : mode == 1 ? L"Prioriza as abas que você usa com mais frequência."
                                 : L"Mantém mais páginas prontas para retomar a navegação.",
-                    x0, 123, inner, 24, 13, 0xffc8d6f1, false, false);
-            c.box(left, 162, area, 110, 13, 0xff241f3d, 0xff51416b);
-            c.lock(x0 + 10, 185, .82f, panel_design::lilac);
-            c.label(privacy() ? L"Esta aba privada" : L"Novas abas privadas", x0 + 29, 171, inner - 143, 28, 16,
-                    white, true, false);
+                    x0, modeTop + 35, inner, 22, 13, 0xffc8d6f1, false, false);
+            c.box(left, privateTop, area, dense ? 94.f : 110.f, 12, 0xff221f39, 0xff4d446a);
+            c.lock(x0 + 10, levelTop - 21, .82f, panel_design::lilac);
+            c.label(privacy() ? L"Esta aba privada" : L"Novas abas privadas", x0 + 29, levelTop - 35,
+                    inner - 143, 28, 16, white, true, false);
             c.label(privateLevel == 0   ? L"Bloqueia recursos de terceiros, inclusive imagens."
-                    : privateLevel == 1 ? L"Permite imagens externas via HTTPS. O servidor vê seu IP."
+                    : privateLevel == 1 ? L"Imagens externas via HTTPS podem revelar seu IP."
                                         : L"Permite recursos externos e a referência da página.",
-                    x0, 241, inner, 24, 13, 0xffe2d8f8, false, false);
+                    x0, levelTop + (dense ? 32 : 35), inner, 22, 13, 0xffe2d8f8, false, false);
         }
         for (int i = 0; i < 3; ++i)
             chip(c, x0 + i * (part + 6), modeTop, part, modes[i], Economy + i, mode == i);
-        chip(c, shortPanel ? left : right - 117, shortPanel ? levelTop : 169.f, shortPanel ? 99.f : 104.f,
+        chip(c, shortPanel ? left : right - 117, shortPanel ? levelTop : levelTop - (dense ? 36 : 37),
+             shortPanel ? 99.f : 104.f,
              L"Privacidade", PrivacyInfo);
         constexpr std::array levels{L"Estrito", L"Equilibrado", L"Compatível"};
         for (int i = 0; i < 3; ++i)
             chip(c, x0 + i * (part + 6), levelTop, part, levels[i], PrivateStrict + i, privateLevel == i);
-        const float options = shortPanel ? levelTop + step : 282.f;
+        const float options = shortPanel ? levelTop + step : dense ? 252.f : 282.f;
         const float half = (area - 8) / 2;
-        chip(c, left, options, half, restoreTabs ? L"Restaurar abas · Sim" : L"Restaurar abas · Não", RestoreTabs,
-             restoreTabs);
+        chip(c, left, options, half, restoreTabs ? L"Restaurar abas · Sim" : L"Restaurar abas · Não",
+             RestoreTabs, restoreTabs);
         if (motionAllowed())
-            chip(c, right - half, options, half, tabMotion.enabled ? L"Animações · Sim" : L"Animações · Não",
-                 ToggleMotion, tabMotion.enabled);
+            chip(c, right - half, options, half,
+                 tabMotion.enabled ? L"Animações · Sim" : L"Animações · Não", ToggleMotion, tabMotion.enabled);
         else
-            c.label(L"Alto contraste", right - 118, options, 118, 32, 13, muted);
+            c.label(L"Sem animações em alto contraste", right - half, options, half, 32, 13, muted);
         const bool security = !privacy() && !site[0];
         const float shortcutWidth = area - (security ? 18.f : 12.f);
         const float dnsWidth = shortcutWidth * .15f, filters = shortcutWidth * (security ? .22f : .42f);
         const float securityWidth = security ? shortcutWidth * .35f : 0.f;
-        chip(c, left, options + step, dnsWidth, L"DNS", Dns);
+        chip(c, left, options + step, dnsWidth, torStatus() ? L"Tor" : vpn() ? L"VPN" : L"DNS", Dns);
         chip(c, left + dnsWidth + 6, options + step, filters, security ? L"AdBlock" : L"AdBlock e filtros", Protection);
         chip(c, left + dnsWidth + filters + 12, options + step, shortcutWidth - dnsWidth - filters - securityWidth,
              L"Downloads", Downloads);
@@ -425,30 +461,30 @@ void Shell::panels(Canvas &c)
     }
     if (page == 4)
     {
-        c.label(L"Privacidade e dados", left, top, area - 96, 38, 21, white, true, false);
+        c.lock(left + 10, top + 19, 1, panel_design::lilac);
+        c.label(L"Privacidade e dados", left + 30, top, area - 116, 38, 21, white, true, false);
         chip(c, right - 72, top + 3, 72, L"Fechar", Cancel);
         const float base = top + 42;
         c.box(left, base, area, 120, 14, 0xff231e36, 0xff413654);
-        c.lock(left + 28, base + 26, .91f, 0xffd0b6ff);
         c.label(!privacy()     ? L"Aba privada"
                 : compatible() ? L"Privada · Compatível"
                 : balanced()   ? L"Privada · Equilibrada"
                                : L"Privada · Estrita",
-                left + 45, base + 8, area - 197, 34, 17, white, true, false);
-        chip(c, right - 144, base + 8, 130, L"Configurações", Settings, true);
-        c.label(L"Cada aba isola cookies e dados dos sites e exige HTTPS.", left + 17, base + 41, area - 34,
-                23, 14, 0xffe1d8f2, false, false);
+                left + 17, base + 8, area - 171, 34, 17, panel_design::lilac, true, false);
+        chip(c, right - 144, base + 8, 130, L"Configurações", Settings);
+        c.label(L"Cada aba privada isola cookies e dados de sites e exige HTTPS.", left + 17, base + 41,
+                area - 34, 23, 13, 0xffe1d8f2, false, false);
         c.label(balanced()     ? L"Imagens externas podem revelar seu IP ao servidor da imagem."
                 : compatible() ? L"Compatível permite sites externos e a referência da página."
                 : privacy()    ? L"Estrita bloqueia recursos de terceiros, inclusive imagens."
-                               : L"Fechar tenta apagar a sessão. Arquivos salvos ficam no disco.",
+                               : L"Ao fechar, a aba tenta apagar os dados. Downloads ficam no disco.",
                 left + 17, base + 65, area - 34, 23, 13, 0xffded3ec, false, false);
         c.label(privacy() ? L"Vale só nesta aba. Recarregue para aplicar à página atual."
                           : L"No modo comum, o perfil pode manter cookies, cache e histórico.",
                 left + 17, base + 88, area - 34, 23, 13, 0xffded3ec, false, false);
-        const float end = base + 130;
+        const float end = base + (sheetHeight < 376 ? 126 : 130);
         c.box(left, end, area, 137, 14, panel_design::card, panel_design::edge);
-        c.label(L"Em qualquer modo", left + 17, end + 9, area - 34, 31, 17, white, true, false);
+        c.label(L"Conexões e registros", left + 17, end + 9, area - 34, 31, 17, panel_design::ice, true, false);
         c.label(torStatus() ? L"Esta aba usa apenas a rede Tor. Sites podem identificar você."
                 : vpn()     ? L"O WARP recebe as conexões. Confira a saída em VPN."
                             : L"Sites veem seu IP. O Google recebe suas pesquisas.",
@@ -461,8 +497,9 @@ void Shell::panels(Canvas &c)
         c.label(reader() ? L"F9 usa o perfil comum, com cookies e SmartScreen."
                          : L"O SmartScreen envia dados sobre sites e arquivos à Microsoft.",
                 left + 17, end + 106, area - 34, 23, 13, 0xffc5cee2, false, false);
-        chip(c, left, end + 147, 179, L"Política da Microsoft", PrivacyStatement);
-        chip(c, right - 160, end + 147, 160, L"Nova aba privada", Private, true);
+        const float actions = end + (sheetHeight < 376 ? 143 : 147);
+        chip(c, left, actions, 179, L"Política da Microsoft", PrivacyStatement);
+        chip(c, right - 160, actions, 160, L"Nova aba privada", Private, true);
         return;
     }
     if (page == 3)
@@ -492,38 +529,46 @@ void Shell::panels(Canvas &c)
         chip(c, right - 151, fileY() + 144, 151, L"Salvar arquivo", ConfirmFile, true);
         return;
     }
-    if (page == 1 && !rows.empty())
+    if (page == 1)
         c.download(left + 11, top + 19, 1.f, accent);
-    const float titleOffset = page == 1 && !rows.empty() ? 30.f : 0.f;
-    c.label(page == 1 ? L"Downloads" : L"AdBlock e filtros", left + titleOffset, top,
-            area - (titleOffset ? 245 : 85), 38, 21, white, true, false);
+    else
+        c.shield(left + 10, top + 19, .96f, paused ? 0xffffc68f : panel_design::mint);
+    const bool history = page == 1 && std::any_of(rows.begin(), rows.end(), [](const Download &row) {
+        return row.progress == 100 || row.primary.empty();
+    });
+    c.label(page == 1 ? L"Downloads" : L"AdBlock e filtros", left + 30, top,
+            area - (history || page == 2 ? 236 : 116), 38, 21, white, true, false);
+    if (history)
+        chip(c, right - 199, top + 3, 119, L"Limpar a lista", ClearDownloads);
+    if (page == 2)
+        chip(c, right - 184, top + 3, 104, L"Privacidade", PrivacyInfo);
     chip(c, right - 72, top + 3, 72, L"Fechar", Cancel);
     if (page == 1)
     {
-        if (!rows.empty())
-            chip(c, right - 199, top + 3, 119, L"Limpar a lista", ClearDownloads);
         if (rows.empty())
         {
-            c.dot(outer / 2, 93, 27, panel_design::card);
-            c.download(outer / 2, 93, 1.12f, accent);
-            c.label(L"Nenhum download", left, 125, area, 30, 17, white, true);
-            c.label(privacy() ? L"Arquivos salvos ficam no disco." : L"Use Ctrl+J para voltar a este painel.",
-                    left, 157, area, 23, 13, muted);
+            c.box(left, 58, area, 98, 12, panel_design::card, panel_design::edge);
+            c.label(L"Nenhum download", left + 16, 70, area - 32, 30, 17, white, true, false);
+            c.label(privacy() ? L"Arquivos salvos ficam no disco." : L"Atalho para abrir este painel",
+                    left + 16, 106, area - (privacy() ? 32 : 110), 26, 13, muted, false, false);
+            if (!privacy())
+            {
+                c.box(right - 87, 106, 71, 27, 7, 0xff233657, 0xff445d80);
+                c.label(L"Ctrl + J", right - 87, 106, 71, 27, 13, panel_design::ice, true);
+            }
             return;
         }
         if (privacy())
         {
-            c.box(left, top + 51, area, 36, 10, 0xff302441, 0xff584574);
-            c.lock(left + 20, top + 69, .8f, accent);
-            c.label(compact ? L"Pedidos expiram em 2 min. Salvar grava no disco."
-                            : L"Pedidos sem confirmação expiram em 2 min. Arquivos salvos ficam no disco "
-                              L"após fechar a aba.",
-                    left + 36, top + 50, area - 46, 36, 13, 0xffecdcff, true, false);
+            c.lock(left + 10, 64, .76f, accent);
+            c.label(L"Pedidos expiram em 2 min. Arquivos salvos ficam no disco.",
+                    left + 28, 48, area - 28, 32, 13, 0xffecdcff, true, false);
         }
         else
         {
-            c.label(L"Limpar a lista mantém os arquivos no disco.", left, top + 47, area, 32, 13, muted,
-                    false, false);
+            c.label(history ? L"Limpar remove só itens encerrados e preserva os arquivos."
+                            : L"Confira o nome e a origem antes de salvar.",
+                    left, 48, area, 32, 13, muted, false, false);
         }
         float y0 = panel_design::listTop();
         scroll = std::clamp(scroll, 0, maxScroll());
@@ -538,7 +583,7 @@ void Shell::panels(Canvas &c)
                               : stopped ? 0xffffb5be
                               : saved   ? panel_design::mint
                                         : accent;
-            c.box(left, pos, area, 119, 13, panel_design::card, panel_design::edge);
+            c.box(left, pos, area, 113, 12, panel_design::card, panel_design::edge);
             c.box(left + 16, pos + 16, 38, 38, 11, 0xff263659);
             if (saved)
             {
@@ -585,40 +630,46 @@ void Shell::panels(Canvas &c)
                 percent = std::to_wstring(r.progress) + L"%";
                 tag = percent.c_str();
             }
-            c.label(tag, left + 16, pos + 77, area - 280, 32, 13, warn ? 0xffffb5be : tint, true, false);
+            c.label(tag, left + 16, pos + 74, area - 288, 32, 13, warn ? 0xffffb5be : tint, true, false);
             if (!r.secondary.empty())
-                chip(c, right - (r.primary.empty() ? 113 : 266), pos + 77, 96, r.secondary.c_str(),
+                chip(c, right - (r.primary.empty() ? 113 : 266), pos + 74, 96, r.secondary.c_str(),
                      Secondary + i, false, r.id);
             if (!r.primary.empty())
-                chip(c, right - 160, pos + 77, 143, r.primary.c_str(), Primary + i, r.pending, r.id);
+                chip(c, right - 160, pos + 74, 143, r.primary.c_str(), Primary + i, r.pending, r.id);
         }
         if (maxScroll() > 0)
         {
-            std::wstring info = std::to_wstring(scroll + 1) + L"–" + std::to_wstring(end) + L" de " +
-                                std::to_wstring(rows.size()) + L"    ·    Role ou use ↑ e ↓";
-            c.label(info.c_str(), left, sheetHeight - 37, area, 26, 12, muted);
+            const float controls = sheetHeight - panel_design::footer;
+            const auto info = std::to_wstring(scroll + 1) + L"–" + std::to_wstring(end) + L" de " +
+                              std::to_wstring(rows.size()) + L"    ·    Role ou use ↑ e ↓";
+            if (scroll > 0)
+                chip(c, left, controls, 98, L"Mais novos", panel_design::newer);
+            c.label(info.c_str(), left + 104, controls, area - 208, 32, 13, muted);
+            if (scroll < maxScroll())
+                chip(c, right - 98, controls, 98, L"Mais antigos", panel_design::older);
         }
         return;
     }
     const float ay = top + 43;
     const auto tint = paused ? 0xffffc68f : 0xff8fe8ca;
     c.box(left, ay, area, 66, 13, paused ? 0xff30241f : 0xff142830, paused ? 0xff51392d : 0xff26414b);
-    c.shield(left + 32, ay + 33, 1.25f, tint);
+    const auto count = std::to_wstring(blocked);
+    const float badge = 44 + std::max(0, int(count.size()) - 2) * 11.5f;
+    c.box(left + 14, ay + 12, badge, 42, 11, paused ? 0xff483525 : 0xff1a4244);
+    c.label(count.c_str(), left + 14, ay + 12, badge, 42, 19, tint, true);
     c.label(compatible() ? L"Privada compatível"
             : balanced() ? L"Proteção equilibrada"
             : privacy()  ? L"Proteção estrita"
             : paused     ? L"Listas pausadas nesta origem"
                          : L"Proteção ativa",
-            left + 60, ay + 6, area - 70, 28, 17, tint, true, false);
-    std::wstring stat = std::to_wstring(blocked) + (blocked == 1 ? L" pedido bloqueado nesta página"
-                                                                 : L" pedidos bloqueados nesta página");
-    c.label(stat.c_str(), left + 60, ay + 33, area - 70, 25, 13, white, false, false);
+            left + badge + 28, ay + 6, area - badge - 40, 28, 17, tint, true, false);
+    c.label(blocked == 1 ? L"Pedido bloqueado nesta página" : L"Pedidos bloqueados nesta página",
+            left + badge + 28, ay + 33, area - badge - 40, 25, 13, white, false, false);
     float by = ay + 76;
     c.box(left, by, area, 169, 13, panel_design::card, panel_design::edge);
-    c.label(L"Filtros de conteúdo", left + 17, by + 11, area - 34, 30, 17, white, true, false);
+    c.label(L"Listas de filtros", left + 17, by + 11, area - 34, 30, 17, white, true, false);
     c.label(listStatus.c_str(), left + 17, by + 43, area - 34, 23, 14, accent, false, false);
-    c.label(compact ? L"EasyList, EasyPrivacy, Brave, uBlock e outras."
-                    : L"EasyList, EasyPrivacy, Brave, uBlock, URLhaus e AdGuard para português e espanhol.",
+    c.label(L"EasyList, EasyPrivacy, Brave, uBlock e outras.",
             left + 17, by + 69, area - 34, 23, 13, muted, false, false);
     if (privacy())
     {

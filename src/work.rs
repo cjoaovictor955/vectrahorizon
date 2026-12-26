@@ -3,7 +3,7 @@ mod panel;
 use crate::{Browser, Panel, Result, Tab, address, audio, google, session, tabs};
 use panel::{Action, Source};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -138,6 +138,20 @@ fn load(path: &Path) -> Result<Vec<Project>> {
     Ok(projects)
 }
 
+// The panel status and the target of "Abrir link" must agree on duplicates.
+fn open_tabs(tabs: &[Tab]) -> HashMap<&str, usize> {
+    let mut open = HashMap::new();
+    for (i, tab) in tabs.iter().enumerate() {
+        if let Some(address) = tab.public_address() {
+            let index = open.entry(address).or_insert(i);
+            if tabs[*index].queued.is_some() && tab.queued.is_none() {
+                *index = i;
+            }
+        }
+    }
+    open
+}
+
 fn missing_links(tabs: &[Tab], mut links: Vec<Url>) -> Result<Vec<Url>> {
     // A link already loading counts as open. A private visit must never
     // change the outcome of opening an ordinary workspace.
@@ -197,7 +211,8 @@ impl Browser {
             .group
             .as_ref()
             .map_or_else(Vec::new, |g| collect_links(&self.tabs, Some(g.id)));
-        let action = panel::show(&projects, &window, &grouped, &self.tabs, i)?;
+        let open = open_tabs(&self.tabs);
+        let action = panel::show(&projects, &window, &grouped, &self.tabs, &open, i)?;
         if self.shell.locked() {
             return Ok(());
         }
@@ -261,11 +276,7 @@ impl Browser {
             }
             Action::Open(index, link) => {
                 let url = &projects[index].links[link];
-                if let Some(at) = self
-                    .tabs
-                    .iter()
-                    .position(|t| t.public_address() == Some(url.as_str()))
-                {
+                if let Some(&at) = open.get(url.as_str()) {
                     return self.select(at);
                 }
                 return self.open_link(url.clone(), false);
@@ -385,6 +396,26 @@ mod tests {
             missing.iter().map(Url::path).collect::<Vec<_>>(),
             ["/private"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_project_link_prefers_a_loaded_public_tab_over_a_queued_copy() -> Result<()> {
+        let url = Url::parse("https://example.org/tasks?user=1")?;
+        let mut private = Tab::new(1, 0, true);
+        private.url = url.to_string();
+        let mut queued = Tab::new(2, 0, false);
+        queued.queued = Some(url.clone());
+        let mut loaded = Tab::new(3, 0, false);
+        loaded.url = url.to_string();
+        let mut tabs = [private, queued, loaded];
+        assert_eq!(open_tabs(&tabs[..1]).get(url.as_str()), None);
+        assert_eq!(open_tabs(&tabs[..2])[url.as_str()], 1);
+        assert_eq!(open_tabs(&tabs)[url.as_str()], 2);
+        tabs.swap(1, 2);
+        let open = open_tabs(&tabs);
+        assert_eq!(open[url.as_str()], 1);
+        assert!(!open.contains_key("https://example.org/tasks?user=2"));
         Ok(())
     }
 

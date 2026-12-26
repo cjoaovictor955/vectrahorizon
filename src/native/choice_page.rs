@@ -1,12 +1,12 @@
 //! Translate one-based native menu rows to absolute indices in the list.
-use super::{Choice, choices};
+use super::{Choice, choices, wide};
 use std::ops::Range;
 
 const PAGE_SIZE: usize = 8;
 
 pub(crate) struct ChoicePage {
     pub range: Range<usize>,
-    more: bool,
+    total: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,7 +24,7 @@ impl ChoicePage {
         let end = start.saturating_add(PAGE_SIZE).min(total);
         Self {
             range: start..end,
-            more: end < total,
+            total,
         }
     }
 
@@ -36,13 +36,36 @@ impl ChoicePage {
         previous: &str,
     ) -> crate::Result<Pick> {
         let fixed = rows.len();
-        if self.more {
-            rows.push(next());
+        self.append_navigation(rows, next, previous);
+        Ok(self.decode(choices(rows)?, first_item, fixed))
+    }
+
+    fn append_navigation(
+        &self,
+        rows: &mut Vec<Choice>,
+        next: impl FnOnce() -> Choice,
+        previous: &str,
+    ) {
+        if self.range.end < self.total {
+            rows.push(self.destination(next(), self.range.end));
         }
         if self.range.start > 0 {
-            rows.push(Choice::new(previous, ""));
+            let back = Choice::new(previous, "");
+            rows.push(self.destination(back, self.range.start.saturating_sub(PAGE_SIZE)));
         }
-        Ok(self.decode(choices(rows)?, first_item, fixed))
+    }
+
+    fn destination(&self, mut choice: Choice, offset: usize) -> Choice {
+        let target = Self::new(offset, self.total).range;
+        if choice.hint == [0] {
+            choice.hint = wide(&format!(
+                "{}–{} de {}",
+                target.start + 1,
+                target.end,
+                self.total
+            ));
+        }
+        choice
     }
 
     fn decode(&self, row: usize, first_item: usize, fixed: usize) -> Pick {
@@ -51,10 +74,11 @@ impl ChoicePage {
         {
             return Pick::Item(self.range.start + index);
         }
-        if self.more && row == fixed + 1 {
+        let more = self.range.end < self.total;
+        if more && row == fixed + 1 {
             return Pick::Move(self.range.end);
         }
-        if self.range.start > 0 && row == fixed + 1 + usize::from(self.more) {
+        if self.range.start > 0 && row == fixed + 1 + usize::from(more) {
             return Pick::Move(self.range.start.saturating_sub(PAGE_SIZE));
         }
         Pick::Other(row)
@@ -64,6 +88,21 @@ impl ChoicePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_describes_the_destination_including_a_short_last_page() {
+        let page = ChoicePage::new(8, 19);
+        let mut rows = Vec::new();
+        page.append_navigation(
+            &mut rows,
+            || Choice::new("Próximas", "").divider(),
+            "Anteriores",
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].hint, wide("17–19 de 19"));
+        assert_eq!(rows[1].hint, wide("1–8 de 19"));
+        assert_eq!(rows[0].flags, Choice::new("", "").divider().flags);
+    }
 
     #[test]
     fn extensions_keep_the_add_action_before_the_items() {

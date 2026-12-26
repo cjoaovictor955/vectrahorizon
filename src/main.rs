@@ -277,6 +277,17 @@ impl Tab {
     fn can_sleep(&self, selected: bool) -> bool {
         !self.visible && self.can_idle(selected)
     }
+    // Apply only to ordinary first visits. Eligibility for suspension is
+    // checked separately, including audio, split view and active transfers.
+    fn brief_visit(&self) -> bool {
+        !self.private
+            && !self.pinned
+            && !self.awaiting_profile
+            && !self.awaiting_rules
+            && self.background_load <= self.hidden_at
+            && self.usage.brief()
+            && self.page.has_document()
+    }
     fn hide(&mut self) -> Result<()> {
         if self.visible
             && self.reader.is_none()
@@ -644,8 +655,30 @@ impl Browser {
         if index >= self.tabs.len() {
             return Ok(());
         }
+        let previous = self.active;
+        let resume = previous != index
+            && self.tabs[index].sleep.asleep()
+            && standby::recent_switch(self.start.elapsed(), self.tabs[index].hidden_at)
+            && self.tabs[index].can_time_return()
+            && self.current().visible
+            && self.current().can_time_return()
+            && self.panel == Panel::Page
+            && !self.shell.locked()
+            && self.minimized.is_none()
+            && matches!(self.mode, Mode::Economy);
         self.foreground(index)?;
-        self.activate()
+        // Only a committed selection starts the renderer. The next HWND
+        // stays hidden until the address, bounds and previous view are ready.
+        // Resume is optional: IsVisible still wakes it on a failed call.
+        let started = resume && self.tabs[index].wake().is_ok();
+        let result = self.activate();
+        if result.is_err() && started && !self.tabs[index].visible {
+            // Do not strand an invisible, awake controller as the selected
+            // page if native layout failed. Restore the last live document.
+            self.foreground(previous)?;
+            self.render(true, true)?;
+        }
+        result
     }
     fn foreground(&mut self, index: usize) -> Result<()> {
         if self.active != index && self.current().game {
@@ -670,9 +703,20 @@ impl Browser {
             } else {
                 self.alternation = policy::Alternation::default();
             }
+            let defer_restore = matches!(from.standby, standby::Standby::Low)
+                && to.sleep.asleep()
+                && standby::recent_switch(at, to.hidden_at)
+                && to.can_time_return();
             self.record_focus(now);
-            // Hand the previous page back to TrySuspend with its normal target.
-            self.tabs[self.active].reset_standby();
+            // Don't block presentation of the next document on an outgoing
+            // LOW -> NORMAL call. The existing tab_deadline handoff restores
+            // it after hiding and always before TrySuspend.
+            let previous = &mut self.tabs[self.active];
+            if defer_restore {
+                previous.recovery = None;
+            } else {
+                previous.reset_standby();
+            }
             self.tabs[self.active].begin_idle(at);
             self.active = index;
             // An appended tab already starts with the same initial weight as
@@ -1188,7 +1232,10 @@ impl Browser {
             {
                 return self.update.start(&storage()?, updates::Trigger::Manual);
             }
-            103 if self.panel == Panel::Settings
+            103 if (self.panel == Panel::Settings
+                || (self.panel == Panel::Page
+                    && self.current().home()
+                    && self.current().reader.is_none()))
                 && !self.current().private
                 && self.site.is_none() =>
             {
@@ -1935,8 +1982,8 @@ impl Browser {
                 ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(40))
             };
         }
-        let standby = self.standby_deadline();
-        let tabs = self.tab_deadline(native::Shell::pressure);
+        let (tabs, settled) = self.tab_deadline(native::Shell::pressure);
+        let standby = self.standby_deadline(settled);
         let mut deadline = self
             .progress_at
             .into_iter()
@@ -1963,7 +2010,10 @@ impl Browser {
     }
     // Re-evaluate only on state changes or the next actual deadline. A rejected
     // suspension isn't retried in a loop; the next activation clears it.
-    fn tab_deadline(&mut self, under_pressure: impl FnOnce(&native::Shell) -> bool) -> ControlFlow {
+    fn tab_deadline(
+        &mut self,
+        under_pressure: impl FnOnce(&native::Shell) -> bool,
+    ) -> (ControlFlow, bool) {
         let elapsed = self.start.elapsed();
         let now = elapsed.as_secs();
         let state = if let Some(start) = self.minimized {
@@ -1987,7 +2037,12 @@ impl Browser {
         candidates.clear();
         // Pending and sleeping views still count towards their own pool's budget.
         let mut pages = [0usize; 2];
+        let mut burst = policy::Burst::default();
+        let mut controllers = 0;
+        let detect_burst = !gaming && matches!(self.mode, Mode::Economy) && self.tabs.len() >= 4;
+        let mut may_release = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            controllers += usize::from(tab.view.is_some());
             if tab.reader.is_some() {
                 tab.suspend_covered_site();
                 continue;
@@ -2001,7 +2056,21 @@ impl Browser {
                 next = next.min(at);
                 continue;
             }
-            if tab.sleep == Sleep::Awake && tab.can_sleep(index == self.active && !external) {
+            may_release |= tab.sleep.asleep() && tab.probe.is_some();
+            // Keep suspended members in the cohort. The first successful
+            // suspension must not undo the deadline for the remaining tabs.
+            if tab.sleep != Sleep::Awake
+                && !(detect_burst && matches!(tab.sleep, Sleep::Pending | Sleep::Sleeping))
+            {
+                continue;
+            }
+            if !tab.can_sleep(index == self.active && !external) {
+                continue;
+            }
+            if detect_burst && tab.brief_visit() {
+                burst.observe(elapsed, tab.hidden_at, tab.sleep.asleep());
+            }
+            if tab.sleep == Sleep::Awake {
                 if gaming {
                     let due = gaming::sleep_at(tab.idle_since(), external);
                     if due <= elapsed {
@@ -2040,6 +2109,12 @@ impl Browser {
                 .mode
                 .sleep_budget(state, rank, pressure, pages[pool], &tab.usage);
             let expected = tab.idle_pattern(&self.alternation, rank, pages[pool]);
+            let budget =
+                if detect_burst && expected == policy::ReturnTime::Unknown && tab.brief_visit() {
+                    burst.cap(budget, rank, self.unfocused_since.is_some())
+                } else {
+                    budget
+                };
             let due = self
                 .mode
                 .sleep_at(tab.idle_since(), budget, expected, self.unfocused_since);
@@ -2049,15 +2124,22 @@ impl Browser {
                 next = next.min(due)
             }
         }
-        self.cold_wakeup = self.cold_deadline();
+        // Every automatic release needs a suspended, inspected page. Both
+        // the probe reply and TrySuspend completion re-enter this scheduler.
+        self.cold_wakeup = if may_release {
+            self.cold_deadline()
+        } else {
+            None
+        };
         if let Some(deadline) = self.cold_wakeup {
             next = next.min(Duration::from_secs(deadline));
         }
-        if next == Duration::MAX {
+        let flow = if next == Duration::MAX {
             ControlFlow::Wait
         } else {
             ControlFlow::WaitUntil(self.start + next)
-        }
+        };
+        (flow, burst.settled(controllers))
     }
 }
 fn storage() -> Result<std::path::PathBuf> {

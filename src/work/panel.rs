@@ -62,13 +62,10 @@ pub(super) fn show(
     window: &[Url],
     grouped: &[Url],
     tabs: &[Tab],
+    open: &HashMap<&str, usize>,
     at: usize,
 ) -> Result<Action> {
     let tab = &tabs[at];
-    let open: HashMap<_, _> = tabs
-        .iter()
-        .filter_map(|t| Some((t.public_address()?, t.queued.is_some())))
-        .collect();
     let current = tab.saved_link();
     let mut strings = Vec::new();
     let mut rows = Vec::new();
@@ -87,8 +84,8 @@ pub(super) fn show(
         for url in links {
             let (title, detail) = display(url);
             let state = match open.get(url.as_str()) {
-                Some(true) => 2,
-                Some(false) => 1,
+                Some(&i) if tabs[i].queued.is_some() => 2,
+                Some(_) => 1,
                 None => 0,
             };
             add(

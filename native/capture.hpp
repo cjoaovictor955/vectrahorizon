@@ -3,6 +3,98 @@
 #include <vfw.h>
 #include <wrl/client.h>
 
+// Use the real dialog and list box with a disposable catalog. A filtered row
+// must still address its original project link when activated.
+extern "C" int vh_test_work_filter() noexcept
+{
+    try
+    {
+        const work::Row rows[] = {{L"Janela", L"", 0, 0}, {L"Grupo", L"", 0, 0},
+                                  {L"Referências", L"", 3, 1}, {L"example.org", L"/um", 0, 0},
+                                  {L"example.org", L"/dois", 0, 2}, {L"example.org", L"/tres", 0, 0}};
+        int result[3]{-1, -1, -1};
+        wchar_t name[33]{};
+        work::Board board;
+        board.sections = {rows, rows + 1, rows + 2};
+        board.selection = result;
+        board.name = name;
+        const auto run = [](HWND win, UINT msg, WPARAM wp, LPARAM lp) noexcept -> INT_PTR {
+            const auto handled = work::dialog(win, msg, wp, lp);
+            if (msg != WM_INITDIALOG)
+                return handled;
+            const HWND field = GetDlgItem(win, work::Search);
+            const HWND list = GetDlgItem(win, work::Links);
+            if (!field || !list || !SetWindowTextW(field, L"ausente") ||
+                SendMessage(list, LB_GETCOUNT, 0, 0) != 0 || IsWindowEnabled(GetDlgItem(win, work::Open)))
+                return EndDialog(win, -1);
+            SendMessage(field, WM_KEYDOWN, VK_ESCAPE, 0);
+            if (GetWindowTextLengthW(field) || SendMessage(list, LB_GETCOUNT, 0, 0) != 3 ||
+                !SetWindowTextW(field, L"DOIS") || SendMessage(list, LB_GETCOUNT, 0, 0) != 1 ||
+                !IsWindowEnabled(GetDlgItem(win, work::Open)))
+                return EndDialog(win, -1);
+            PostMessage(win, WM_CLOSE, 0, 0); // Cancel if the Open command stops being handled.
+            SendMessage(win, WM_COMMAND, MAKEWPARAM(work::Open, BN_CLICKED), 0);
+            return FALSE;
+        };
+        const auto selected = DialogBoxParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(230), ui.root, run,
+                                             reinterpret_cast<LPARAM>(&board));
+        return selected == 6 && result[0] == 0 && result[1] == 1;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+extern "C" int vh_test_download_pages() noexcept
+{
+    if (ui.page || !ui.rows.empty())
+        return false;
+    struct Restore
+    {
+        ~Restore()
+        {
+            ui.rows.clear();
+            ui.page = ui.scroll = ui.keyFocus = 0;
+            ui.sheetHits.clear();
+            ui.placeSheet();
+        }
+    } restore;
+    try
+    {
+        ui.page = 1;
+        for (std::uint64_t i = 1; i <= 8; ++i)
+            ui.rows.push_back({i, L"Exemplo.pdf", L"Em andamento", L"Pausar", L"Cancelar", 35, false, false});
+        if (!ui.placeSheet())
+            return false;
+        const auto click = [](int action) {
+            UpdateWindow(ui.sheet);
+            for (const auto &hit : ui.sheetHits)
+                if (hit.action == action && ui.hit(hit.x + hit.w / 2, hit.y + 16, true) == action)
+                {
+                    ui.activate(action);
+                    return true;
+                }
+            return false;
+        };
+        const int step = panel_design::visible(ui.sheetHeight, int(ui.rows.size()));
+        if (step < 1 || step > 3 || !click(panel_design::older) || ui.scroll != step)
+            return false;
+        if (!click(panel_design::newer) || ui.scroll)
+            return false;
+        UpdateWindow(ui.sheet);
+        ui.keyFocus = Primary;
+        std::swap(ui.rows[0], ui.rows[1]);
+        InvalidateRect(ui.sheet, nullptr, FALSE);
+        UpdateWindow(ui.sheet);
+        return ui.keyFocus == Primary + 1;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 // Exercise the actual modeless editor and hit targets on the disposable profile.
 extern "C" int vh_test_style() noexcept
 {
@@ -240,12 +332,15 @@ extern "C" int vh_test_close_hover(int prepare) noexcept
 // include hit testing and GDI completion, but not compositor presentation.
 extern "C" int vh_test_strip(int phase, double *times) noexcept
 {
-    // Switching between two fully visible start tabs must not damage the
-    // unrelated buttons on the right. This runs before WM_PAINT consumes it.
-    if (phase == 2 && ui.stripLayout().shown == int(ui.tabs.size()) && !ui.hover)
+    // The first two start tabs share the same controls at every supported
+    // width. Check the real damage before WM_PAINT consumes it. The third
+    // tab can switch a narrow window to compact controls.
+    if (!ui.hover && ((phase == 1 && ui.tabs.size() == 2) ||
+                      (phase == 2 && ui.stripLayout().shown == int(ui.tabs.size()))))
     {
         RECT bounds{};
-        if (!GetUpdateRect(ui.panel, &bounds, FALSE) || bounds.right > ui.px(ui.dnsLeft()))
+        if (!GetUpdateRect(ui.panel, &bounds, FALSE) || bounds.left < ui.px(42) ||
+            bounds.right > ui.px(ui.dnsLeft()))
             return 0;
     }
     if (!times || !ui.home || ui.privacy() || ui.locked || ui.page || !UpdateWindow(ui.panel))
@@ -429,11 +524,16 @@ bool sameHomePixels(const RECT &client) noexcept
         if (!std::equal(reference, reference + count, result, same))
             return false;
         const RECT strip{0, 0, client.right, ui.px(43)};
-        if (strip.bottom > client.bottom || !PatBlt(tiled.dc, 0, 0, strip.right, strip.bottom, BLACKNESS) ||
-            !paintStrip(tiled.dc, strip) || !GdiFlush())
-            return false;
-        if (!std::equal(reference, reference + count, result, same))
-            return false;
+        const RECT tabs{ui.px(42), 0, ui.px(ui.dnsLeft()), strip.bottom};
+        for (const auto &area : {strip, tabs})
+        {
+            if (area.bottom > client.bottom ||
+                !PatBlt(tiled.dc, area.left, 0, area.right - area.left, area.bottom, BLACKNESS) ||
+                !paintStrip(tiled.dc, area) || !GdiFlush())
+                return false;
+            if (!std::equal(reference, reference + count, result, same))
+                return false;
+        }
         // Erase two separated bands, leaving the search area untouched.
         // The split repaint must replace both without disturbing the gap.
         const RECT pair{0, 0, client.right, std::min(client.bottom, LONG(ui.px(ui.y + 171)))};
@@ -536,7 +636,7 @@ extern "C" int vh_test_paint(double *timings, int count, double *area, size_t *b
     if (!ui.home || ui.privacy() || ui.page || ui.locked || !timings || !area || !bytes || count <= 0)
         return 0;
     int previous = Address;
-    for (int next : {Google, Youtube, Github, NewReader, PrivacyInfo, Address})
+    for (int next : {Google, Youtube, Github, NewReader, Favorites, HomeTabs, Customize, PrivacyInfo, Address})
     {
         if (ui.startFocus(previous, false) != next || ui.startFocus(next, true) != previous)
             return 0;
@@ -629,6 +729,24 @@ bool drawMenuFrame(popup::Popup &menu, HDC dc, int width, int height)
             !selects(L'f', Close, false) || (hasSiteData && !selects(L'D', SiteControls, true)) ||
             !selects(L'd', Downloads, false))
             return false;
+    }
+    if (menu.rows.front().tab())
+    {
+        const auto key = [&](wchar_t ch) {
+            return SendMessage(ui.root, WM_MENUCHAR, MAKEWPARAM(ch, MF_POPUP),
+                               reinterpret_cast<LPARAM>(menu.handle));
+        };
+        for (size_t i : {size_t(0), menu.rows.size() - 1})
+        {
+            const auto number = std::to_wstring(menu.rows[i].action - SelectTab + 1);
+            LRESULT selected = 0;
+            for (const auto digit : number)
+                selected = key(digit);
+            if (HIWORD(selected) != MNC_SELECT || LOWORD(selected) != i)
+                return false;
+            for (size_t j = 0; j < number.size(); ++j)
+                key(L'\b');
+        }
     }
     int top = 0;
     UINT index = 0;

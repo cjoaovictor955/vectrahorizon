@@ -5,6 +5,15 @@ use std::time::{Duration, Instant};
 
 const DELAY: Duration = Duration::from_secs(8);
 const SETTLED_DELAY: Duration = Duration::from_secs(3);
+// Let the last suspension finish its cleanup before reducing the one
+// visible controller. A quick return cancels the hint altogether.
+const QUIET_AFTER_SUSPEND: Duration = Duration::from_millis(500);
+
+// After the ordinary standby grace period, let visibility resume the
+// renderer. A separate Resume can run a queued timer ahead of presentation.
+pub(super) fn recent_switch(elapsed: Duration, hidden: Duration) -> bool {
+    elapsed.checked_sub(hidden).is_some_and(|age| age < DELAY)
+}
 
 // VectraFlux observes only the initial burst. Two readings suffice on small
 // pages. A large renderer gets a bounded window to cool down, never a poller.
@@ -123,7 +132,13 @@ impl Standby {
                 *self = Self::Waiting(due);
                 return Some(due);
             }
-            Self::Waiting(due) if now < due && !delay.is_zero() => return Some(due),
+            Self::Waiting(due) if now < due && !delay.is_zero() => {
+                // A confirmation can shorten the original grace period once.
+                // Repeated events must never slide the deadline forwards.
+                let due = due.min(now + delay);
+                *self = Self::Waiting(due);
+                return Some(due);
+            }
             Self::Normal | Self::Waiting(_) => {
                 *self = if set(true) {
                     Self::Low
@@ -178,7 +193,7 @@ impl Tab {
 }
 
 impl Browser {
-    pub(super) fn standby_deadline(&mut self) -> Option<Instant> {
+    pub(super) fn standby_deadline(&mut self, settled: bool) -> Option<Instant> {
         // Only the selected page owns this timer, even with queued links.
         let tab = self.tabs.get(self.active)?;
         tab.view.as_ref()?;
@@ -202,7 +217,21 @@ impl Browser {
             && tab.page.has_document();
         // Only count once, when arming a new grace period. A timer already
         // in flight must never slide with page events or background releases.
-        let delay = if allowed
+        // A burst is a short-lived signal, derived from the existing suspend
+        // replies. Only the remaining awake, visible page changes its target.
+        let delay = if settled
+            && allowed
+            && self.unfocused_since.is_some()
+            && self.minimized.is_none()
+            && self.panel == crate::Panel::Page
+            && tab.visible
+            && !tab.pinned
+            && !tab.game
+            && !tab.awaiting_rules
+            && !tab.awaiting_profile
+        {
+            QUIET_AFTER_SUSPEND
+        } else if allowed
             && matches!(tab.standby, Standby::Normal)
             && self.tabs.len() > crate::cold::SETTLED
             && self
@@ -257,6 +286,18 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_resume_stops_at_the_ordinary_standby_deadline() {
+        let hidden = Duration::from_secs(64);
+        assert!(!recent_switch(Duration::ZERO, hidden));
+        assert!(recent_switch(
+            hidden + DELAY - Duration::from_millis(1),
+            hidden
+        ));
+        assert!(!recent_switch(hidden + DELAY, hidden));
+        assert!(!recent_switch(hidden + DELAY * 8, hidden));
+    }
 
     #[test]
     fn burst_requires_drop_and_quiet_then_restores_without_polling() {
@@ -334,6 +375,51 @@ mod tests {
         );
         assert_eq!(state.update(false, due, |_| panic!()), None);
         assert_eq!(state.update(true, due, |_| panic!()), Some(due + DELAY));
+        assert!(!state.reduced());
+    }
+
+    #[test]
+    fn settling_can_only_shorten_an_existing_deadline() {
+        let mut state = Standby::Normal;
+        let t = Instant::now();
+        let pause = QUIET_AFTER_SUSPEND;
+        let confirmed = t + Duration::from_millis(750);
+        let due = confirmed + pause;
+        assert_eq!(state.update(true, t, |_| panic!()), Some(t + DELAY));
+        assert_eq!(
+            state.update_after(true, confirmed, pause, |_| panic!()),
+            Some(due)
+        );
+        assert_eq!(
+            state.update_after(true, confirmed + pause / 2, pause, |_| panic!()),
+            Some(due)
+        );
+        assert_eq!(state.update(true, due, |low| low), None);
+        assert!(state.reduced());
+        assert_eq!(state.update(false, due, |low| !low), None);
+        let normal = due + DELAY;
+        assert_eq!(state.update(true, due, |_| panic!()), Some(normal));
+        assert_eq!(
+            state.update_after(true, normal - pause / 2, pause, |_| panic!()),
+            Some(normal)
+        );
+        assert_eq!(state.update(false, normal, |_| panic!()), None);
+        assert!(!state.reduced());
+    }
+
+    #[test]
+    fn confirmed_burst_advances_pending_target_once_and_focus_restores_it() {
+        let mut state = Standby::default();
+        let t = Instant::now();
+        assert_eq!(state.update(true, t, |_| panic!()), Some(t + DELAY));
+        let confirmed = t + Duration::from_millis(1500);
+        assert_eq!(
+            state.update_after(true, confirmed, Duration::ZERO, |low| low),
+            None
+        );
+        assert!(state.reduced());
+        assert_eq!(state.update(true, confirmed, |_| panic!()), None);
+        assert_eq!(state.update(false, confirmed, |low| !low), None);
         assert!(!state.reduced());
     }
 

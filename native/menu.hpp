@@ -3,10 +3,13 @@
 // and focus behavior. Its model and brush live only while the menu is open.
 namespace popup
 {
-constexpr art::C surface = 0xff11192d, subtle = 0xffb5c4df, mint = 0xff86e4c7;
+constexpr art::C surface = 0xff0f182b, subtle = 0xffb6c8e5, mint = 0xff8de8d3;
+constexpr art::C ice = 0xffb6d8ff, lilac = 0xffcdbaff, rule = 0xff30415d;
 constexpr float widthFor(int kind)
 {
-    return kind >= TabMenu && kind < GroupMenu ? 296.f : 376.f;
+    if (kind == ListTabs)
+        return 402.f;
+    return kind >= TabMenu && kind < GroupMenu ? 320.f : 376.f;
 }
 constexpr int canDuplicate = 1 << 18;
 constexpr int canSave = 1 << 22, canPair = 1 << 23;
@@ -16,10 +19,41 @@ struct Row
     int action{};
     std::wstring title, hint, spoken;
     bool divider{}, checked{}, detail{}, bookmark{};
+    std::uint8_t pageLength{};
+    std::int16_t volume{-1};
     std::vector<Row> children;
+    bool tab() const noexcept
+    {
+        return action >= SelectTab && action < CloseTab;
+    }
+    bool matches(std::wstring_view prefix) const noexcept
+    {
+        if (!action || title.empty() || prefix.empty())
+            return false;
+        if (tab() && prefix.size() <= 3 && prefix.front() >= L'1' && prefix.front() <= L'9')
+        {
+            int number = 0;
+            for (const auto ch : prefix)
+            {
+                if (ch < L'0' || ch > L'9')
+                    return false;
+                number = number * 10 + (ch - L'0');
+            }
+            return number == action - SelectTab + 1;
+        }
+        // Both the visible prefix (group or pin) and page title are searchable.
+        auto starts = [&](const wchar_t *text) {
+            const auto n = static_cast<int>(prefix.size());
+            return CompareStringOrdinal(text, n, prefix.data(), n, TRUE) == CSTR_EQUAL;
+        };
+        return (prefix.size() <= title.size() && starts(title.data())) ||
+               (prefix.size() <= pageLength && pageLength < title.size() &&
+                starts(title.data() + (title.size() - pageLength)));
+    }
     float height() const noexcept
     {
-        const float body = action == UpdateOnExit ? 74.f : !action ? 60.f : detail ? 52.f : action >= 10000 ? 38.f : 31.f;
+        const float body = action == UpdateOnExit ? 74.f : !action ? 60.f : detail ? 52.f
+                           : tab() || action >= 10000 ? 38.f : 31.f;
         return body + (divider ? 7.f : 0.f);
     }
 };
@@ -42,9 +76,10 @@ Rows build(int kind, std::optional<bool> preference)
     };
     if (kind == PowerMode)
     {
-        add(0, L"VectraFlux 2.0", L"Uso de recursos nesta sessão");
-        const wchar_t *notes[]{L"Suspende ou libera abas inativas", L"Prioriza as abas mais usadas",
-                               L"Mantém mais páginas prontas"};
+        add(0, L"VectraFlux 3.0", L"Escolha um modo para esta sessão");
+        const wchar_t *notes[]{L"Suspende ou libera abas inativas mais cedo",
+                               L"Prioriza as abas que você usa com frequência",
+                               L"Mantém mais abas prontas para retomar"};
         for (int i = 0; i < 3; ++i)
             add(Economy + i, modes[i], notes[i], false, ui.mode == i, true);
     }
@@ -58,6 +93,9 @@ Rows build(int kind, std::optional<bool> preference)
                                             : tab.title.substr(0, 100);
             if (!title.empty() && IS_HIGH_SURROGATE(title.back()))
                 title.pop_back();
+            if (title.empty())
+                title = L"Página";
+            const auto pageLength = static_cast<std::uint8_t>(title.size()); // At most 100 UTF-16 units.
             // Solo overrides the stored mute preference until the mix ends.
             // Quiet also applies to future views, including unloaded tabs.
             const int sound = ui.showSound(i) ? tab.flags : 0;
@@ -77,7 +115,8 @@ Rows build(int kind, std::optional<bool> preference)
                 title = tab.group->name + L"  ·  " + title;
             if (tab.flags & pinnedTab)
                 title = L"Fixada  ·  " + title;
-            add(SelectTab + i, title.empty() ? L"Página" : title, state, false, i == ui.active);
+            add(SelectTab + i, std::move(title), state, false, i == ui.active);
+            rows.back().pageLength = pageLength;
         }
     }
     else if (kind >= GroupMenu && kind < GroupMenu + int(ui.tabs.size()))
@@ -137,7 +176,7 @@ Rows build(int kind, std::optional<bool> preference)
             if (!(tab.flags & 4) && !ui.privacy())
                 add(EditGroup, L"Editar nome e cor");
             add(LeaveGroup, L"Remover aba do grupo");
-            add(BreakGroup, L"Desagrupar todas do grupo");
+            add(BreakGroup, L"Desagrupar sem fechar");
         }
         if (!pinned)
             add(NewGroup, L"Criar grupo com esta aba", L"", !rows.empty());
@@ -168,7 +207,7 @@ Rows build(int kind, std::optional<bool> preference)
         if (common && ui.restoreTabs)
             add(ReopenTab, L"Reabrir aba fechada", L"Ctrl+Shift+T", true);
         if (preference.value_or(false))
-            add(ReleaseMemory, L"Liberar memória da aba", L"Recarrega ao voltar", true, false, true);
+            add(ReleaseMemory, L"Liberar memória da aba", L"A página será recarregada ao voltar", true, false, true);
         add(Close, L"Fechar aba", i == ui.active ? L"Ctrl+W" : L"", !preference.value_or(false));
     }
     else
@@ -179,22 +218,22 @@ Rows build(int kind, std::optional<bool> preference)
         {
             std::wstring title = std::wstring(L"Versão ") + ui.updateVersion + L" verificada";
             std::wstring hint = ui.installedCopy
-                ? (ui.updateSelected ? L"Atualizar ao fechar · Clique para adiar" : L"Adiada · Clique para atualizar ao fechar")
-                : (ui.updateSelected ? L"Abrir instalador ao fechar · Clique para adiar" : L"Clique para abrir o instalador ao fechar");
+                ? (ui.updateSelected ? L"Atualizar ao fechar · Desmarque para adiar" : L"Adiada · Marque para atualizar ao fechar")
+                : (ui.updateSelected ? L"Abrir o instalador ao fechar" : L"Marque para abrir o instalador ao fechar");
             add(UpdateOnExit, std::move(title), std::move(hint), false, ui.updateSelected, true);
         }
         add(Normal, regular ? L"Nova aba" : L"Nova aba comum", !ui.privacy() ? L"Ctrl+T" : L"");
         add(Private, L"Nova aba privada", L"Ctrl+Shift+N");
-        if (!ui.page)
+        if (!ui.page && !ui.site[0])
             add(Organize, L"Organizar abas", L"Shift+F10");
         if (!ui.page && !ui.site[0] && !ui.privacy())
         {
-            add(GameMode, L"Modo Jogo…", ui.tabs[ui.active].flags & gameTab ? L"Em foco" : L"");
+            add(GameMode, L"Modo Jogo…", ui.tabs[ui.active].flags & gameTab ? L"Em foco" : L"", true);
             add(WorkMode, L"Trabalho…");
         }
         if (!ui.privacy() && ui.home)
             add(NewReader, ui.reader() ? L"Sair da leitura" : L"Modo de leitura", L"Ctrl+Shift+L");
-        if (ui.tabs.size() > 1)
+        if (!ui.site[0])
         {
             // Count only when the menu opens. The strip already has these
             // flags, so this needs neither timers nor process inspection.
@@ -212,11 +251,9 @@ Rows build(int kind, std::optional<bool> preference)
             count(1, L" suspensa", L" suspensas");
             count(64, L" liberada", L" liberadas");
             count(16, L" em espera", L" em espera");
-            if (summary.empty())
-                add(ListTabs, L"Abas abertas", std::to_wstring(ui.tabs.size()));
-            else
-                add(ListTabs, L"Abas abertas  ·  " + std::to_wstring(ui.tabs.size()), std::move(summary),
-                    false, false, true);
+            const bool detail = !summary.empty();
+            add(ListTabs, L"Abas abertas  ·  " + std::to_wstring(ui.tabs.size()), std::move(summary),
+                false, false, detail);
         }
         if (document && !ui.privacy())
         {
@@ -240,14 +277,14 @@ Rows build(int kind, std::optional<bool> preference)
         {
             if (document)
                 add(Bookmark, L"Salvar nos favoritos", L"Ctrl+D");
-            add(Favorites, L"Favoritos", L"Ctrl+Shift+O");
+            add(Favorites, L"Favoritos", L"Ctrl+Shift+O", !document);
             add(Extensions, L"Extensões");
         }
         add(Settings, L"Configurações", L"Ctrl+,", true);
         if (document && !ui.reader())
             add(SiteControls, L"Dados e permissões do site");
         add(Downloads, L"Downloads", L"Ctrl+J");
-        add(Protection, L"AdBlock e filtros", L"Ctrl+Shift+B");
+        add(Protection, L"AdBlock e filtros", L"Ctrl+Shift+B", true);
         if (!ui.vpn())
             add(Dns, L"Escolher DNS", L"Ctrl+Shift+D");
         if (ui.vpn())
@@ -273,7 +310,7 @@ Rows build(int kind, std::optional<bool> preference)
 
 void icon(Canvas &c, int action, float x, float y)
 {
-    const art::C ink = action == Close ? 0xffffb7bf : 0xffbed4ff;
+    const art::C ink = action == Close ? 0xffffb7bf : ice;
     auto stroke = [&](float x1, float y1, float x2, float y2) {
         c.line(x + x1, y + y1, x + x2, y + y2, ink, 1.55f);
     };
@@ -285,7 +322,7 @@ void icon(Canvas &c, int action, float x, float y)
         break;
     case Private:
     case SiteControls:
-        c.lock(x, y, .88f, 0xffc9afff);
+        c.lock(x, y, .88f, lilac);
         break;
     case TorTab:
     case Vpn:
@@ -384,6 +421,36 @@ void icon(Canvas &c, int action, float x, float y)
     case PinTab:
         c.pin(x, y, 1.f, ink);
         break;
+    case FoldGroup:
+    case LeaveGroup:
+    case BreakGroup:
+        c.box(x - 7, y - 5, 14, 10, 3, surface, lilac);
+        if (action == FoldGroup)
+            stroke(-3, 0, 3, 0);
+        else if (action == LeaveGroup)
+            c.arrow(x + 4, y, .7f, ink);
+        else
+            stroke(0, -5, 0, 5);
+        break;
+    case EditGroup:
+        stroke(-6, 3, 3, -6);
+        stroke(3, -6, 6, -3);
+        stroke(6, -3, -3, 6);
+        stroke(-3, 6, -6, 6);
+        stroke(-6, 6, -6, 3);
+        break;
+    case GroupLeft:
+    case GroupRight:
+    case MoveFirst:
+    case MoveLast:
+    case MoveLeft:
+    case MoveRight: {
+        const float direction = action == MoveLeft || action == MoveFirst || action == GroupLeft ? -1.f : 1.f;
+        c.arrow(x, y, direction * .84f, ink);
+        if (action == MoveFirst || action == MoveLast)
+            stroke(8 * direction, -5, 8 * direction, 5);
+        break;
+    }
     case Protect:
         c.shield(x, y, .84f, ink);
         break;
@@ -435,10 +502,6 @@ void icon(Canvas &c, int action, float x, float y)
         if (action >= JoinGroup && action < JoinGroup + int(ui.tabs.size()) &&
             ui.tabs[action - JoinGroup].group)
             c.dot(x, y, 5, groupColors[ui.tabs[action - JoinGroup].group->color]);
-        else if (action >= SelectTab && action < CloseTab)
-            c.label(std::to_wstring(action - SelectTab + 1).c_str(), x - 17, y - 12, 34, 24, 12, subtle);
-        else if (action == MoveLeft || action == MoveFirst || action == MoveRight || action == MoveLast)
-            c.arrow(x, y, action == MoveLeft || action == MoveFirst ? -1.f : 1.f, ink);
         else if (action == AddAdjacent || action == AddInGroup || action == NewGroup)
         {
             stroke(-5, 0, 5, 0);
@@ -456,22 +519,23 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
     c.g.FillRectangle(&bg, x, y, w, row.height() + 1);
     if (row.divider)
     {
-        c.line(x + 15, y + 4, x + w - 15, y + 4, 0xff2b394e, 1);
+        c.line(x + 15, y + 4, x + w - 15, y + 4, rule, 1);
         y += 7;
     }
     const float height = row.height() - (row.divider ? 7.f : 0.f), mid = y + height / 2;
     if (!row.action)
     {
         const float inset = row.bookmark ? 52.f : 17.f;
+        c.box(x, y, w, height, 0, 0xff16243d);
         if (row.bookmark)
         {
             c.box(x + 13, mid - 15, 30, 30, 10, 0xff213452);
             icon(c, Bookmark, x + 28, mid);
         }
         c.label(row.title.c_str(), x + inset, y + (row.hint.empty() ? 16.f : 6.f), w - inset - 14, 26, 15,
-                art::white, false, false, L"Segoe UI Semibold");
+                ice, false, false, L"Segoe UI Semibold");
         c.label(row.hint.c_str(), x + inset, y + 29, w - inset - 14, 20, 12.5f, subtle, false, false);
-        c.line(x + 14, y + height - 2, x + w - 14, y + height - 2, 0xff2b394e, 1);
+        c.line(x + 14, y + height - 1, x + w - 14, y + height - 1, rule, 1);
         return;
     }
     if (row.action == UpdateOnExit)
@@ -489,45 +553,68 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
         return;
     }
     if (selected || row.checked)
-        c.box(x + 6, y + 2, w - 12, height - 4, 8, selected ? 0xff2b3f66 : 0xff1a3244,
-              selected ? 0xff9ec6ff : 0);
-    if (row.checked)
+        c.box(x + 5, y + 2, w - 10, height - 4, 8, selected ? 0xff273f64 : 0xff182e43,
+              selected ? ice : 0xff27465b);
+    if (row.tab())
     {
-        c.line(x + 17, mid, x + 21, mid + 4, mint, 2);
-        c.line(x + 21, mid + 4, x + 29, mid - 5, mint, 2);
+        c.box(x + 12, mid - 11, 30, 22, 7, row.checked ? mint : 0xff21314d);
+        c.label(std::to_wstring(row.action - SelectTab + 1).c_str(), x + 12, mid - 12, 30, 23, 12,
+                row.checked ? surface : ice, false, true, L"Segoe UI Semibold");
     }
     else if (row.action < 10000)
         icon(c, row.action, x + 23, mid);
-    const float inset = row.action >= 10000 && !row.checked ? 18.f : 41.f;
-    const bool more = row.action == PowerMode || row.action == ListTabs;
-    const bool shortcut = row.hint.starts_with(L"Ctrl+") || row.hint == L"F9" || row.action == Organize;
-    const float space = row.detail || row.hint.empty() ? 0.f : shortcut ? 102.f : 124.f;
+    if (row.checked)
+    {
+        // Keep titles, numbers and icons aligned when the selection changes.
+        c.line(x + w - 29, mid, x + w - 25, mid + 4, mint, 2);
+        c.line(x + w - 25, mid + 4, x + w - 17, mid - 5, mint, 2);
+        w -= 24;
+    }
+    if (row.volume >= 0)
+    {
+        // All rows share the same scale and 100% marker, even the checked one.
+        const float left = x + 80, length = 164;
+        const auto color = row.volume > 100 ? 0xffffc387 : mint;
+        c.box(left, mid - 2, length, 4, 2, 0xff344664);
+        if (row.volume)
+            c.box(left, mid - 2, length * row.volume / 500.f, 4, 2, color);
+        c.line(left + length / 5, mid - 5, left + length / 5, mid + 5, ice, 1.3f);
+    }
+    const float inset = row.tab() ? 50.f : row.action >= 10000 ? 17.f : 41.f;
+    const bool more = row.action == PowerMode;
+    const bool shortcut = !row.detail && !row.tab() && row.action != FoldGroup &&
+                          (row.hint.starts_with(L"Ctrl+") || row.hint == L"F9" || row.action == Organize);
+    const float key = row.hint.size() > 6 ? 90.f : row.hint.size() > 2 ? 57.f : 32.f;
+    const float space = row.action == ListTabs ? 99.f : row.detail || row.hint.empty() ? 0.f
+                                                   : shortcut ? key + 9 : 124.f;
     c.label(row.title.c_str(), x + inset, y + (row.detail ? 3.f : -1.f), w - inset - 14 - space,
-            row.detail ? 24.f : height, 14, row.checked ? mint : art::white, false, false,
+            row.detail ? 24.f : height, 14, row.checked ? mint : row.action == Close ? 0xffffc9d0 : art::white,
+            false, false,
             row.detail || row.checked ? L"Segoe UI Semibold" : L"Segoe UI");
     if (row.detail)
-        c.label(row.hint.c_str(), x + inset, y + 24, w - inset - (more ? 30.f : 14.f), 22, 12.5f, subtle,
+        c.label(row.hint.c_str(), x + inset, y + 24, w - inset - 14, 22, 12.5f, subtle,
                 false, false);
-    else if (shortcut)
+    if (shortcut || row.action == ListTabs)
     {
-        const float key = row.hint.size() > 6 ? 86.f : row.hint.size() > 2 ? 57.f : 32.f;
-        const float left = x + w - key - 15;
-        c.box(left, mid - 11, key, 22, 6, selected ? 0xff203358 : 0xff1c2946,
-              selected ? 0xff7893c7 : 0xff384e75);
-        c.label(row.hint.c_str(), left, mid - 12, key, 23, 12, 0xffd2e2ff);
+        const float width = row.action == ListTabs ? 90.f : key;
+        const float left = x + w - width - 15;
+        const float center = row.detail ? y + 15 : mid;
+        c.box(left, center - 11, width, 22, 6, selected ? 0xff1a2e4d : 0xff192842,
+              selected ? 0xff7893c7 : 0xff32496a);
+        c.label(row.action == ListTabs ? L"Ctrl+Shift+A" : row.hint.c_str(),
+                left, center - 12, width, 23, 12, 0xffd2e2ff);
     }
     else if (more)
     {
-        const art::C ink = row.action != PowerMode ? art::blue
-                           : ui.mode == 0          ? mint
-                           : ui.mode == 1          ? art::blue
-                                                   : 0xffffcb93;
-        c.label(row.hint.c_str(), x + w - space - 17, y - 1, space - 15, height, 12, ink, false, false,
-                L"Segoe UI Semibold", true);
+        const art::C ink = ui.mode == 0 ? mint : ui.mode == 1 ? art::blue : 0xffffcb93;
+        constexpr float badge = 96.f;
+        c.box(x + w - badge - 31, mid - 10, badge, 20, 7, 0xff1f3550);
+        c.label(row.hint.c_str(), x + w - badge - 31, mid - 11, badge, 21, 12, ink, false, true,
+                L"Segoe UI Semibold");
     }
-    else if (!row.hint.empty())
-        c.label(row.hint.c_str(), x + w - space - 17, y - 1, space, height, 12, subtle, false, false,
-                L"Segoe UI", true);
+    else if (!row.detail && !row.hint.empty())
+        c.label(row.hint.c_str(), x + w - space - 15, y - 1, space, height, 12, row.tab() ? lilac : subtle,
+                false, false, L"Segoe UI", true);
     if (more || row.action == ArrangeTab)
     {
         c.line(x + w - 20, mid - 4, x + w - 16, mid, subtle);
@@ -581,9 +668,14 @@ struct Popup
         }
         for (auto &row : rows)
         {
-            row.spoken = row.title;
+            if (row.tab())
+                row.spoken = std::to_wstring(row.action - SelectTab + 1) + L" · " + row.title;
+            else
+                row.spoken = row.title;
             if (!row.hint.empty())
                 row.spoken += L"\t" + row.hint;
+            if (row.action == ListTabs)
+                row.spoken += row.hint.empty() ? L"\tCtrl+Shift+A" : L" · Ctrl+Shift+A";
             UINT flags = row.checked ? MF_CHECKED : MF_UNCHECKED;
             if (!row.action)
                 flags |= MF_GRAYED;
@@ -608,7 +700,19 @@ struct Popup
             {
                 if (row.divider && !AppendMenu(handle, MF_SEPARATOR, 0, nullptr))
                     return false;
-                std::replace(row.spoken.begin(), row.spoken.end(), L'&', L' ');
+                // Escape the Windows mnemonic marker without dropping literal ampersands.
+                if (row.spoken.find(L'&') != std::wstring::npos)
+                {
+                    std::wstring escaped;
+                    escaped.reserve(row.spoken.size());
+                    for (wchar_t ch : row.spoken)
+                    {
+                        if (ch == L'&')
+                            escaped += L'&';
+                        escaped += ch;
+                    }
+                    row.spoken.swap(escaped);
+                }
                 if (!AppendMenu(handle, flags | MF_STRING, id, row.spoken.c_str()))
                     return false;
             }
@@ -652,7 +756,7 @@ struct Popup
         return nullptr;
     }
 
-    LRESULT selectInitial(wchar_t letter) const noexcept
+    LRESULT selectMatch(std::wstring_view prefix) const noexcept
     {
         // Cycle repeated initials. Even a unique match such as "Fechar aba"
         // must wait for explicit confirmation with Enter.
@@ -661,11 +765,9 @@ struct Popup
         bool next = false;
         for (UINT i = 0; i < count; ++i)
         {
-            const auto &title = rows[i].title;
-            if (!rows[i].action || title.empty() ||
-                CompareStringOrdinal(title.data(), 1, &letter, 1, TRUE) != CSTR_EQUAL)
+            if (!rows[i].matches(prefix))
                 continue;
-            if (next)
+            if (next || prefix.size() > 1)
                 return MAKELRESULT(i, MNC_SELECT);
             if (first == count)
                 first = i;
@@ -674,6 +776,42 @@ struct Popup
             next = GetMenuItemInfo(handle, i, TRUE, &info) && (info.fState & MFS_HILITE);
         }
         return first == count ? MNC_IGNORE : MAKELRESULT(first, MNC_SELECT);
+    }
+
+    // Search only while this menu is tracking. No timers or heap allocations
+    // in WM_MENUCHAR. Other menus keep cycling by initial.
+    mutable std::array<wchar_t, 32> typed{};
+    mutable std::size_t length{};
+    mutable ULONGLONG lastKey{};
+    LRESULT selectInitial(wchar_t letter) const noexcept
+    {
+        if (rows.empty() || !rows.front().tab())
+            return selectMatch({&letter, 1});
+        const auto now = GetTickCount64();
+        if (now - lastKey > 1000)
+            length = 0;
+        lastKey = now;
+        if (letter == L'\b' && length)
+            return selectMatch({typed.data(), --length});
+        if (letter < L' ')
+            return MNC_IGNORE;
+        if (length && length < typed.size())
+        {
+            typed[length++] = letter;
+            const auto hit = selectMatch({typed.data(), length});
+            if (hit != MNC_IGNORE)
+                return hit;
+            // A scrolling menu preview may start past both the first digit
+            // and the first two digits. Keep a numeric prefix through the
+            // third key instead of falling back to an unrelated single tab.
+            if (length <= 3 && typed[0] >= L'1' && typed[0] <= L'9' &&
+                std::all_of(typed.begin() + 1, typed.begin() + length,
+                            [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; }))
+                return MNC_IGNORE;
+        }
+        typed[0] = letter;
+        length = 1;
+        return selectMatch({typed.data(), length});
     }
 };
 const Popup *live{};
@@ -789,6 +927,8 @@ extern "C" int vh_choices(const ChoiceRow *items, std::size_t count) noexcept
                             bool(item.flags & 2),
                             bool(item.flags & 4),
                             bool(item.flags & 8)});
+            if (item.flags & 16)
+                rows.back().volume = static_cast<std::int16_t>(std::clamp(item.flags >> 8, 0, 500));
         }
         const int kind = rows.front().bookmark ? Favorites : SiteControls;
         const int choice = trackPopup(kind, std::move(rows));

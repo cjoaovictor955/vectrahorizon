@@ -3,6 +3,7 @@
 // because the mouse capture or the native menu can outlive a navigation.
 void Shell::project()
 {
+    const float oldDns = dnsLeft();
     const bool grouped = std::any_of(tabs.begin(), tabs.end(), [](const Tab &t) { return bool(t.group); });
     if (grouped || groups)
     {
@@ -45,12 +46,14 @@ void Shell::project()
     pinCount = 0;
     while (pinCount < int(tabs.size()) && (tabs[pinCount].flags & pinnedTab))
         ++pinCount;
+    // Group headers, collapsed groups and pinned widths affect compact mode.
+    toolsChanged |= oldDns != dnsLeft();
     orderDirty = false;
 }
 
-Strip Shell::stripLayout() const
+Strip Shell::stripLayout(int index) const
 {
-    const int count = slots(), selected = groups ? groups->positions[active] : active;
+    const int count = slots(), selected = groups ? groups->positions[index] : index;
     const float room = std::max(112.f, dnsLeft() - 94);
     if (!pinCount)
     {

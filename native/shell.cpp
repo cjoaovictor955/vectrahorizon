@@ -159,6 +159,7 @@ enum Action
     UpdateOnExit = 104,
     CheckUpdate = 105,
     VectraSecurity = 106,
+    HomeTabs, // Separate focus and repaint target for the home shortcut.
     GroupHeader = 700,
     SelectTab = 1000,
     CloseTab = 2000,
@@ -305,7 +306,7 @@ struct Shell
     };
     std::unique_ptr<Projection> groups;
     int pinCount{};
-    bool orderDirty{}, stripChanged{}, linkOver{};
+    bool orderDirty{}, stripChanged{}, toolsChanged{}, linkOver{};
     void project();
     int slots() const
     {
@@ -547,9 +548,15 @@ struct Shell
     {
         return w >= 865 && !pending && w - 477 < (slots() - pinCount) * 90.f + pinCount * Strip::pinnedWidth;
     }
+    // Condense both ends of the toolbar together. Keep the same geometry for
+    // painting, hit tests, tab reordering and the overflow menu anchor.
+    bool narrowTools() const
+    {
+        return w < 865 && slots() > 2;
+    }
     float dnsLeft() const
     {
-        return w - (w < 865 ? 259.f : compactMode() ? 296.f : 383.f);
+        return w - (narrowTools() ? 187.f : w < 865 ? 259.f : compactMode() ? 296.f : 383.f);
     }
     int px(float v) const
     {
@@ -604,7 +611,11 @@ struct Shell
             tabMotion.progress = 0.f;
         }
     }
-    Strip stripLayout() const;
+    Strip stripLayout(int index) const;
+    Strip stripLayout() const
+    {
+        return stripLayout(active);
+    }
     // Capture only geometry from the last painted frame, including a partially
     // completed transition. The closed tab and its pixels can be freed at once.
     void rememberStrip(int removed, int opening)
@@ -867,7 +878,8 @@ struct Shell
     int startFocus(int from, bool previous) const
     {
         const auto &tiles = custom::current.tiles;
-        const std::array order{Address,links[tiles[0]],links[tiles[1]],links[tiles[2]],links[tiles[3]],PrivacyInfo};
+        const std::array order{Address,links[tiles[0]],links[tiles[1]],links[tiles[2]],links[tiles[3]],
+                               Favorites, HomeTabs, Customize, PrivacyInfo};
         if (reader())
         {
             if (from == Alternate)
@@ -893,7 +905,7 @@ struct Shell
         SetFocus(edit);
         SendMessage(edit, EM_SETSEL, 0, -1);
     }
-    bool layout(int previousTab = -1)
+    bool layout(int previousTab = -1, bool tabsOnly = false)
     {
         RECT rect{};
         GetClientRect(root, &rect);
@@ -935,6 +947,13 @@ struct Shell
                     RECT part{px(layout.left(index) - 4), 0, px(layout.left(index + 1) + 1), px(43)};
                     InvalidateRect(panel, &part, FALSE);
                 }
+            }
+            else if (tabsOnly && layoutKind == Layout::Start && !toolsChanged)
+            {
+                // Include the new-tab button and overflow count. The logo and
+                // stationary tools have their own hover/notification damage.
+                RECT strip{px(42), 0, px(dnsLeft()), px(43)};
+                InvalidateRect(panel, &strip, FALSE);
             }
             else
             {
@@ -1159,7 +1178,12 @@ struct Shell
             const float inset = std::clamp((tw - 80) / 30, 0.f, 1.f);
             const bool audio = !pinned && showSound(i) && tw >= (close ? 74.f : 48.f);
             const float audioWidth = audio ? 20.f : 0.f;
-            const bool iconOnly = pinned || tw < (close ? 86.f : 60.f) + audioWidth;
+            // In a narrow active tab, spend the space of the generic home/dot
+            // glyph on the title. Never remove a favicon or a state indicator.
+            const bool titleOnly = close && tw >= 78 && tw < 96 && !audio &&
+                                   !(tab.flags & (1 | 2 | 4 | 8 | 16 | 64 | 4096)) &&
+                                   !(custom::current.icons && tab.icon);
+            const bool iconOnly = pinned || tw < (close ? 78.f : 60.f) + audioWidth;
             const float sx = iconOnly ? tx + (tw - (close ? 28 : 4) - audioWidth) * .5f : tx + 12 + 2 * inset;
             if (audio)
             {
@@ -1199,13 +1223,13 @@ struct Shell
             }
             else if (tab.flags & 2)
                 c.pin(sx, 21, .74f, 0xff8ae6c7);
-            else if (tab.flags & 2048)
+            else if (!titleOnly && (tab.flags & 2048))
                 c.house(sx, 21, blue);
             else if (pinned)
                 c.pin(sx, 21, .82f, blue);
-            else
+            else if (!titleOnly)
                 c.dot(sx, 21, 3.5f, blue);
-            const float offset = 22 + 4 * inset;
+            const float offset = titleOnly ? 9.f : 22 + 4 * inset;
             const float labelWidth = tw - offset - (close ? 28.f : 7.f) - audioWidth;
             if (!iconOnly)
             {
@@ -1272,71 +1296,97 @@ struct Shell
             c.line(left + 34, 24, left + 38, 20, 0xffadc6f5, 1.4f);
             hits.push_back({left, 5, 44, 32, ListTabs});
         }
-        if (page == 5 || hover == Dns || dnsWaiting)
-            c.box(dnsX, 6, 62, 30, 9,
-                  dnsWaiting ? 0xff463729 : Horizon::mix(base, 0xff243653, page == 5 ? 1.f : hoverLevel));
-        const auto tint =
-            dnsWaiting ? 0xffffc46c : (dnsSelected > 0 && !dnsWindows ? 0xff80e8cb : 0xff93baff);
-        c.globe(dnsX + 14, 21, vpn() ? 0xff86e4c7 : tint);
-        c.label(vpn() ? L"VPN" : L"DNS", dnsX + 23, 6, 36, 28, 12, vpn() ? 0xff86e4c7 : 0xffc7d7ef);
-        hits.push_back({dnsX, 5, 62, 32, Dns});
-        if (compactMode())
-        {
-            if (hover == PowerMode)
-                c.box(w - 230, 5, 34, 32, 9, Horizon::mix(base, 0xff243653, hoverLevel));
-            c.gauge(w - 213, 21, mode);
-            hits.push_back({w - 230, 5, 34, 32, PowerMode});
-        }
-        else if (w >= 865)
-        {
-            const bool waiting = pending && page == 0;
-            if (waiting || hover == PowerMode)
-                c.box(w - 311, 6, 116, 30, 9,
-                      waiting ? 0xff423221 : Horizon::mix(base, 0xff243653, hoverLevel));
-            if (waiting)
-                c.dot(w - 299, 21, 3.5f, 0xffffbf6d);
-            else
-                c.gauge(w - 299, 21, mode);
-            c.label(waiting ? L"Salvar arquivo" : modes[mode], w - 286, 7, 89, 26, 12,
-                    waiting ? 0xffffcf90 : 0xffc7d7ef, false, false);
-            hits.push_back({w - 311, 6, 116, 30, waiting ? Downloads : PowerMode});
-        }
-        c.line(w - 192, 13, w - 192, 29, 0xff344158, 1);
-        auto tool = [&](float cx, int action, bool selected) {
-            hits.push_back({cx - 17, 4, 34, 34, action});
-            if (hover == action || selected)
-                c.box(cx - 15, 6, 30, 30, 9,
-                      selected ? 0xff39304e : Horizon::mix(base, 0xff2b364c, hoverLevel));
-        };
-        tool(w - 171, Private, privacy());
-        c.lock(w - 171, 21, .94f, privacy() ? 0xffdfc2ff : 0xffc1b3e0);
-        tool(w - 133, Downloads, page == 1 || page == 3);
-        c.download(w - 133, 21, .9f, downloads ? 0xff9ec8ff : 0xffcbd7ef);
-        if (downloads)
-        {
-            c.dot(w - 124, 12, 8, pending ? 0xffffc994 : 0xff6e9eff);
-            c.label(downloads > 9 ? L"+" : std::to_wstring(downloads).c_str(), w - 132, 3, 16, 17, 10,
-                    0xff091528, true);
-        }
         const auto shieldColor = paused ? 0xffffc68f : 0xff8fe8ca;
-        c.box(w - 109, 7, 60, 28, 14,
-              paused ? 0xff412c27
-              : hover == Protection || page == 2
-                  ? Horizon::mix(0xff112d33, 0xff1e4545, page == 2 ? 1.f : hoverLevel)
-                  : 0xff112d33);
-        if (hover == Protection)
-            c.label(L"AdBlock", w - 109, 6, 60, 29, 12, shieldColor, true);
+        if (narrowTools())
+        {
+            // Five distinct 34 DIP targets, even when only 560 DIP are available.
+            const auto compactButton = [&](int index, int action, bool selected, C surface) {
+                const float cx = dnsX + 17 + index * 36;
+                hits.push_back({cx - 17, 4, 34, 34, action});
+                if (selected || hover == action)
+                    c.box(cx - 16, 5, 32, 32, 10, selected ? surface : Horizon::mix(base, surface, hoverLevel));
+                return cx;
+            };
+            const auto net = compactButton(0, Dns, page == 5 || dnsWaiting, 0xff243653);
+            c.globe(net, 21, dnsWaiting ? 0xffffc46c : (vpn() || (dnsSelected > 0 && !dnsWindows))
+                                                        ? 0xff80e8cb : 0xff93baff);
+            c.lock(compactButton(1, Private, privacy(), 0xff39304e), 21, .94f,
+                   privacy() ? 0xffdfc2ff : 0xffc1b3e0);
+            const auto arrow = compactButton(2, Downloads, page == 1 || page == 3, 0xff243653);
+            c.download(arrow, 21, .9f, 0xffcbd7ef);
+            if (downloads || pending)
+                c.dot(arrow + 9, 12, 3.5f, pending ? 0xffffc994 : 0xff6e9eff);
+            c.shield(compactButton(3, Protection, page == 2 || paused,
+                                   paused ? 0xff412c27 : 0xff1e4545), 21, .91f, shieldColor);
+            compactButton(4, Menu, false, 0xff2b364c);
+        }
         else
         {
-            c.shield(w - 93, 21, .85f, shieldColor);
-            c.label(paused         ? L"–"
-                    : !blocked     ? L"Ads"
-                    : blocked > 99 ? L"99+"
-                                   : std::to_wstring(blocked).c_str(),
-                    w - 85, 6, 33, 29, 12, shieldColor, true);
+            if (page == 5 || hover == Dns || dnsWaiting)
+                c.box(dnsX, 6, 62, 30, 9,
+                      dnsWaiting ? 0xff463729 : Horizon::mix(base, 0xff243653, page == 5 ? 1.f : hoverLevel));
+            const auto tint =
+                dnsWaiting ? 0xffffc46c : (dnsSelected > 0 && !dnsWindows ? 0xff80e8cb : 0xff93baff);
+            c.globe(dnsX + 14, 21, vpn() ? 0xff86e4c7 : tint);
+            c.label(vpn() ? L"VPN" : L"DNS", dnsX + 23, 6, 36, 28, 12, vpn() ? 0xff86e4c7 : 0xffc7d7ef);
+            hits.push_back({dnsX, 5, 62, 32, Dns});
+            if (compactMode())
+            {
+                if (hover == PowerMode)
+                    c.box(w - 230, 5, 34, 32, 9, Horizon::mix(base, 0xff243653, hoverLevel));
+                c.gauge(w - 213, 21, mode);
+                hits.push_back({w - 230, 5, 34, 32, PowerMode});
+            }
+            else if (w >= 865)
+            {
+                const bool waiting = pending && page == 0;
+                if (waiting || hover == PowerMode)
+                    c.box(w - 311, 6, 116, 30, 9,
+                          waiting ? 0xff423221 : Horizon::mix(base, 0xff243653, hoverLevel));
+                if (waiting)
+                    c.dot(w - 299, 21, 3.5f, 0xffffbf6d);
+                else
+                    c.gauge(w - 299, 21, mode);
+                c.label(waiting ? L"Salvar arquivo" : modes[mode], w - 286, 7, 89, 26, 12,
+                        waiting ? 0xffffcf90 : 0xffc7d7ef, false, false);
+                hits.push_back({w - 311, 6, 116, 30, waiting ? Downloads : PowerMode});
+            }
+            c.line(w - 192, 13, w - 192, 29, 0xff344158, 1);
+            auto tool = [&](float cx, int action, bool selected) {
+                hits.push_back({cx - 17, 4, 34, 34, action});
+                if (hover == action || selected)
+                    c.box(cx - 15, 6, 30, 30, 9,
+                          selected ? 0xff39304e : Horizon::mix(base, 0xff2b364c, hoverLevel));
+            };
+            tool(w - 171, Private, privacy());
+            c.lock(w - 171, 21, .94f, privacy() ? 0xffdfc2ff : 0xffc1b3e0);
+            tool(w - 133, Downloads, page == 1 || page == 3);
+            c.download(w - 133, 21, .9f, downloads ? 0xff9ec8ff : 0xffcbd7ef);
+            if (downloads)
+            {
+                c.dot(w - 124, 12, 8, pending ? 0xffffc994 : 0xff6e9eff);
+                c.label(downloads > 9 ? L"+" : std::to_wstring(downloads).c_str(), w - 132, 3, 16, 17, 10,
+                        0xff091528, true);
+            }
+            c.box(w - 109, 7, 60, 28, 14,
+                  paused ? 0xff412c27
+                  : hover == Protection || page == 2
+                      ? Horizon::mix(0xff112d33, 0xff1e4545, page == 2 ? 1.f : hoverLevel)
+                      : 0xff112d33);
+            if (hover == Protection)
+                c.label(L"AdBlock", w - 109, 6, 60, 29, 12, shieldColor, true);
+            else
+            {
+                c.shield(w - 93, 21, .85f, shieldColor);
+                c.label(paused         ? L"–"
+                        : !blocked     ? L"0"
+                        : blocked > 99 ? L"99+"
+                                       : std::to_wstring(blocked).c_str(),
+                        w - 85, 6, 33, 29, 12, shieldColor, true);
+            }
+            hits.push_back({w - 110, 4, 62, 34, Protection});
+            tool(w - 26, Menu, false);
         }
-        hits.push_back({w - 110, 4, 62, 34, Protection});
-        tool(w - 26, Menu, false);
         for (float offset : {-6.f, 0.f, 6.f})
             c.dot(w - 26 + offset, 21, 1.65f, white);
         if (updateVersion[0])
@@ -1551,13 +1601,44 @@ void Shell::startPage(Canvas &c, bool draw)
             c.shortcut(i, iconX, std::round((top + height * .5f) * 4.f) * .25f);
             c.label(sites[i], iconX + 19, top - 1, 66, height, 13, white, false, false, L"Segoe UI Semibold");
         }
-        if (draw && !compact && c.visible(mid - 150, top + 64, 300, 31))
-        {
-            const float tip = top + 68;
-            c.box(mid - 143, tip, 80, 22, 6, 0x80142342, 0x609ebcea);
-            c.label(L"Ctrl + Enter", mid - 143, tip - 1, 80, 23, 12, 0xffe1eaff);
-            c.label(L"Guardar em uma aba de espera", mid - 57, tip - 2, 206, 25, 13, 0xffcfdeff);
-        }
+        // Local actions stay independent of the four draggable site shortcuts.
+        const float row = top + height + (compact ? 12.f : 18.f);
+        const auto quick = [&](float left, float span, int action, const wchar_t *text) {
+            hits.push_back({left, row, span, 34, action});
+            if (!draw || !c.visible(left - 2, row - 2, span + 4, 38))
+                return;
+            const bool focus = keyFocus == action && GetFocus() == panel;
+            const C ink = focus ? white : 0xffd0e1fc;
+            const C fill = hover == action ? Horizon::mix(0xff17294c, 0xff304c78, hoverLevel) : 0xd6101e39;
+            c.box(left, row, span, 34, 17, fill, focus ? white : 0x667996c1);
+            const float a = left + 19, b = row + 17;
+            if (action == Favorites)
+            {
+                c.line(a - 4, b + 6, a - 4, b - 6, ink);
+                c.line(a - 4, b - 6, a + 4, b - 6, ink);
+                c.line(a + 4, b - 6, a + 4, b + 6, ink);
+                c.line(a + 4, b + 6, a, b + 3, ink);
+                c.line(a, b + 3, a - 4, b + 6, ink);
+            }
+            else if (action == HomeTabs)
+            {
+                c.box(a - 6, b - 3, 10, 9, 2, 0xff142345, ink);
+                c.line(a - 1, b - 6, a + 7, b - 6, ink);
+                c.line(a + 7, b - 6, a + 7, b + 2, ink);
+            }
+            else
+            {
+                for (float k : {-1.f, 1.f})
+                {
+                    c.line(a - 6, b + k * 3, a + 6, b + k * 3, ink);
+                    c.dot(a + k * 3, b + k * 3, 2.3f, ink);
+                }
+            }
+            c.label(text, left + 33, row - 1, span - 36, 34, 13, ink, false, false);
+        };
+        quick(mid - 183, 104, Favorites, L"Favoritos");
+        quick(mid - 71, 128, HomeTabs, L"Abas abertas");
+        quick(mid + 65, 118, Customize, L"Personalizar");
     }
     const float notice = std::min(w - 24, 500.f);
     if (draw && c.visible(mid - notice / 2, h - 35, notice, 27))
@@ -1620,6 +1701,8 @@ struct Modifiers
         {
             switch (key)
             {
+            case 'A':
+                return ListTabs;
             case 'N':
                 return Private;
             case 'O':
@@ -1790,6 +1873,9 @@ bool paintStrip(HDC dc, const RECT &area)
             continue;
         {
             Canvas canvas(frame.dc, ui.scale, x - pad, area.top);
+            // The final copy can be much narrower than the reusable DIB.
+            // Cull labels and paths past its padded edge as well.
+            canvas.clip.Width = std::min(canvas.clip.Width, float(part.right - x + 2 * pad) / ui.scale);
             ui.paint(canvas, false);
         }
         if (!BitBlt(dc, x, area.top, std::min(stripSlice, area.right - x), height, frame.dc, pad, 0, SRCCOPY))
@@ -2563,11 +2649,13 @@ extern "C" int vh_tab_count(int count, int removed) noexcept
         if (ui.drag.id)
             ui.endDrag(false);
         ui.rememberStrip(removed, count == old + 1 ? old : -1);
+        const float oldDns = ui.dnsLeft();
         ui.orderDirty = true;
         if (removed >= 0)
             ui.tabs.erase(ui.tabs.begin() + removed);
         else
             ui.tabs.resize(static_cast<size_t>(count));
+        ui.toolsChanged |= oldDns != ui.dnsLeft();
         ui.resetTargets();
         return 1;
     }
@@ -2725,7 +2813,7 @@ extern "C" int vh_dns(int selected, int system, int confirmation, int enabled, i
             ui.sheetHits.clear();
             ui.pressed = ui.keyFocus = 0;
         }
-        ui.stripChanged |=
+        ui.toolsChanged |=
             ui.dnsSelected != selected || ui.dnsWindows != (system != 0) || ui.dnsWaiting != (waiting != 0);
         ui.dnsSelected = selected;
         ui.dnsWindows = system != 0;
@@ -2769,7 +2857,7 @@ extern "C" int vh_panel(int kind, const wchar_t *status, unsigned blocked, int p
         }
         if (ui.home && ui.privacy() && ui.privateLevel != privateLevel)
             ui.invalidate(PrivacyInfo);
-        ui.stripChanged |= ui.page != kind || ui.blocked != blocked || ui.paused != (paused != 0) ||
+        ui.toolsChanged |= ui.page != kind || ui.blocked != blocked || ui.paused != (paused != 0) ||
                            ui.downloads != count || ui.pending != (pending != 0);
         ui.privateLevel = privateLevel;
         ui.restoreTabs = restoreTabs != 0;
@@ -2958,15 +3046,19 @@ extern "C" int vh_show(int index, int home, int loading, int mode, int readable,
     if (length >= std::size(ui.site))
         return 0;
     const bool selected = ui.active != index;
+    const bool sameStart = ui.home && home && !ui.page && !ui.locked && !ui.guarded &&
+                           !ui.toolsChanged && ui.mode == mode;
+    const bool tabsOnly = sameStart && (selected || ui.orderDirty || ui.stripChanged);
     // Partial selection is only safe with the same geometry and unchanged
     // controls. Pending animations and structural changes need a fresh strip.
     int previousTab = -1;
-    if (selected && ui.home && home && !ui.page && !ui.locked && !ui.guarded && !ui.groups &&
-        !ui.orderDirty && !ui.stripChanged && !ui.tabMotion.running && ui.mode == mode && ui.active >= 0 &&
+    if (selected && sameStart && !ui.groups &&
+        !ui.orderDirty && !ui.stripChanged && !ui.tabMotion.running && ui.active >= 0 &&
         ui.active < int(ui.tabs.size()) && index >= 0 && index < int(ui.tabs.size()) && !ui.hits.empty())
     {
         const auto layout = ui.stripLayout();
-        if (layout.shown == int(ui.tabs.size()))
+        const auto next = ui.stripLayout(index);
+        if (layout.first == next.first && layout.shown == next.shown && layout.width == next.width)
             previousTab = ui.active;
     }
     if (ui.orderDirty)
@@ -3016,9 +3108,10 @@ extern "C" int vh_show(int index, int home, int loading, int mode, int readable,
     if (ui.locked || ui.appBar())
         ui.stopAccent();
     ui.animateStrip();
-    if (!ui.layout(previousTab))
+    if (!ui.layout(previousTab, tabsOnly))
         return 0;
     ui.stripChanged = false;
+    ui.toolsChanged = false;
     // A failed activation may leave the previous native frame on screen.
     // Lift the exclusion only after a complete common frame, never just
     // because the final private tab was removed from Rust's collection.

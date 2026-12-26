@@ -34,6 +34,10 @@ unsafe extern "C" {
     fn vh_customize() -> i32;
     #[cfg(feature = "dev-mcp")]
     fn vh_test_style() -> i32;
+    #[cfg(feature = "dev-mcp")]
+    fn vh_test_work_filter() -> i32;
+    #[cfg(feature = "dev-mcp")]
+    fn vh_test_download_pages() -> i32;
     fn vh_done();
     fn vh_tab_count(count: i32, removed: i32) -> i32;
     fn vh_tab(index: i32, title: *const u16, flags: i32, id: u64) -> i32;
@@ -242,6 +246,12 @@ impl Choice {
     }
     pub(crate) fn detail(mut self) -> Self {
         self.flags |= 4;
+        self
+    }
+    // The percent stays in the accessible label. Native drawing reads the
+    // optional meter from the upper bits, without parsing localized text.
+    pub(crate) fn volume_meter(mut self, percent: u16) -> Self {
+        self.flags |= 16 | (i32::from(percent.min(500)) << 8);
         self
     }
     pub(crate) fn bookmark(mut self) -> Self {
@@ -845,6 +855,18 @@ impl Shell {
         Ok(())
     }
     #[cfg(feature = "dev-mcp")]
+    pub fn test_panels(&self) -> crate::Result<()> {
+        // SAFETY: called from the self-test on the UI thread. Both fixtures
+        // own all their rows and destroy their controls before returning.
+        if unsafe { vh_test_work_filter() } == 0 {
+            return Err("Falha na filtragem ou seleção do link em Trabalho.".into());
+        }
+        if unsafe { vh_test_download_pages() } == 0 {
+            return Err("Falha na paginação ou no foco em Downloads.".into());
+        }
+        Ok(())
+    }
+    #[cfg(feature = "dev-mcp")]
     pub fn test_style(&self) -> bool {
         // SAFETY: exercise the editor on its own UI thread, with no retained pointers.
         unsafe { vh_test_style() != 0 }
@@ -959,6 +981,7 @@ mod shortcut_tests {
                 assert_eq!(keys(&[VK_CONTROL], k), action);
             }
             for (k, action) in [
+                (b'A', 52),
                 (b'N', 22),
                 (b'O', 86),
                 (b'S', 87),

@@ -384,10 +384,42 @@ fn directive(line: &str, active: bool, stack: &mut Vec<Branch>) -> bool {
     }
 }
 
+// EasyList's /prebid.$script,domain=~prebid.org also matches query values
+// and source maps. Scope only that signature to script filenames. Keep the
+// engine in charge of domain exclusions, exceptions and independent blocks.
+const PREBID_PATH: &str = r"/^https?:\/\/[^/?#]+\/(?:[^?#]*\/)?prebid\.(?:[^/?#]+\.)?[cm]?js(?:[?#]|$)/$script,domain=~prebid.org";
+
+#[derive(Default)]
+struct PrebidRule {
+    block: bool,
+    cancel: bool,
+}
+
+impl PrebidRule {
+    fn take(&mut self, options: &[u8]) -> bool {
+        let (mut script, mut domain, mut cancel) = (false, false, false);
+        for option in options.split(|&b| b == b',') {
+            match option {
+                b"script" => script = true,
+                b"domain=~prebid.org" => domain = true,
+                b"badfilter" => cancel = true,
+                _ => return false,
+            }
+        }
+        if !(script && domain) {
+            return false;
+        }
+        self.block |= !cancel;
+        self.cancel |= cancel;
+        true
+    }
+}
+
 fn desktop_rules(text: String) -> String {
     // Compact into the allocation owned by the loader. Both cursors move
-    // forward and only the final missing LF can grow the original buffer.
+    // forward. Append any longer replacement only after reading all lines.
     let mut data = text.into_bytes();
+    let mut prebid = PrebidRule::default();
     let mut read = if data.starts_with(b"\xef\xbb\xbf") {
         3
     } else {
@@ -428,6 +460,11 @@ fn desktop_rules(text: String) -> String {
             if written >= 1024 && (line.is_empty() || line.starts_with(b"!")) {
                 continue;
             }
+            if let Some(options) = line.strip_prefix(b"/prebid.$")
+                && prebid.take(options)
+            {
+                continue;
+            }
             // Vectra never executes subscription scriptlets. Reject only the
             // injection form, never exceptions or network patterns with '#'.
             if let Some(pos) = hash
@@ -452,6 +489,15 @@ fn desktop_rules(text: String) -> String {
         }
     }
     data.truncate(written);
+    // $badfilter can come from a different list. Give both forms the same
+    // new pattern so the engine still pairs them regardless of list order.
+    if prebid.block || prebid.cancel {
+        data.extend_from_slice(PREBID_PATH.as_bytes());
+        if prebid.cancel {
+            data.extend_from_slice(b",badfilter");
+        }
+        data.push(b'\n');
+    }
     String::from_utf8(data).expect("joined UTF-8 lines")
 }
 
@@ -552,6 +598,87 @@ mod tests {
                 rules.decide(url, "https://editor.example", "script", "GET", Normal),
                 Decision::Allow,
                 "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn prebid_subscription_matches_script_paths_and_keeps_its_scope() {
+        let rules = Rules::compile(["/prebid.$script,domain=~prebid.org\r\n".into()]);
+        let source = "https://news.example";
+        let decide = |url, origin, kind| rules.decide(url, origin, kind, "GET", Normal);
+        for url in [
+            "https://news.example/assets/prebid.js.map",
+            "https://static.example/prebid.min.js.map?hash=123",
+            "https://news.example/cart.js?include=/prebid.min.js",
+            "https://static.example/app.js?v=1&ref=/cdn/prebid.8.2.js",
+            "https://news.example/app.js#/prebid.js",
+            "https://static.example/prebid.js/docs.js",
+        ] {
+            assert_eq!(decide(url, source, "script"), Decision::Allow, "{url}");
+        }
+        for url in [
+            "https://static.example/prebid.js?ref=/app.js",
+            "https://news.example/prebid-bundle.min.js",
+            "https://static.example/bids/PREBID.9.1.MIN.JS?v=3",
+            "http://static.example/prebid.vendor.mjs?file=/prebid.js.map",
+            "https://news.example/libs/prebid.cjs",
+        ] {
+            assert_eq!(decide(url, source, "script"), Decision::Block, "{url}");
+        }
+        let versioned = "https://static.example/prebid.8.2.js";
+        assert_eq!(decide(versioned, source, "image"), Decision::Allow);
+        assert_eq!(
+            decide(versioned, "https://docs.prebid.org", "script"),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn prebid_precision_keeps_independent_filters_and_exceptions() {
+        let rules = Rules::compile([
+            "/prebid.$script,domain=~prebid.org".into(),
+            "||blocked.example^$script\n\
+             &tracking=1$script\n\
+             @@||cdn.example/prebid.vendor.js$script\n\
+             @@||cdn.example/prebid.js.map$script\n\
+             ||cdn.example/prebid.js.map$script,important\n\
+             /prebid.$script,domain=protected.example"
+                .into(),
+        ]);
+        let decide = |url, source| rules.decide(url, source, "script", "GET", Normal);
+        let source = "https://news.example";
+        assert_eq!(
+            decide("https://cdn.example/prebid.vendor.js", source),
+            Decision::Allow
+        );
+        for url in [
+            "https://blocked.example/prebid.js.map",
+            "https://cdn.example/app.js?src=/prebid.min.js&tracking=1",
+            "https://cdn.example/prebid.js.map",
+        ] {
+            assert_eq!(decide(url, source), Decision::Block, "{url}");
+        }
+        let query = "https://cdn.example/app.js?src=/prebid.min.js";
+        assert_eq!(decide(query, source), Decision::Allow);
+        assert_eq!(decide(query, "https://protected.example"), Decision::Block);
+    }
+
+    #[test]
+    fn prebid_badfilter_and_inactive_rules_do_not_enable_a_block() {
+        let url = "https://cdn.example/prebid.vendor.mjs";
+        let rule = "/prebid.$script,domain=~prebid.org";
+        for lists in [
+            vec![format!("!#if env_mobile\n{rule}\n!#endif")],
+            vec![
+                rule.into(),
+                "/prebid.$badfilter,domain=~prebid.org,script".into(),
+            ],
+        ] {
+            let rules = Rules::compile(lists);
+            assert_eq!(
+                rules.decide(url, "https://news.example", "script", "GET", Normal),
+                Decision::Allow
             );
         }
     }

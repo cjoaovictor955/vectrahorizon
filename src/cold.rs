@@ -201,6 +201,10 @@ pub(super) struct Probe {
 }
 
 impl Probe {
+    fn approved(&self) -> bool {
+        matches!(self.cost.load(Ordering::Acquire), ORDINARY | CHEAP)
+    }
+
     fn cheap(&self) -> bool {
         self.cost.load(Ordering::Acquire) == CHEAP
     }
@@ -217,7 +221,9 @@ impl Probe {
         view.evaluate_script_with_callback(include_str!("cold.js"), move |reply| {
             let verdict = inspection(&reply);
             result.store(verdict, Ordering::Release);
-            if verdict == CHEAP && Arc::strong_count(&result) > 1 {
+            // Pending and rejected documents have no eviction timer. Either
+            // positive verdict can make this group eligible for the first time.
+            if matches!(verdict, ORDINARY | CHEAP) && Arc::strong_count(&result) > 1 {
                 crate::native::post(crate::Msg::StaticProbeReady);
             }
         })
@@ -226,10 +232,7 @@ impl Probe {
     }
 
     fn confirmed(&self, tab: &Tab, view: &WebView) -> windows::core::Result<bool> {
-        if self.cost.load(Ordering::Acquire) == KEEP
-            || !tab.page.can_reopen()
-            || self.target.as_str() != tab.url
-        {
+        if !self.approved() || !tab.page.can_reopen() || self.target.as_str() != tab.url {
             return Ok(false);
         }
         Self::still_suspended(tab, view)
@@ -280,7 +283,7 @@ fn release_order(tabs: &[Tab]) -> impl Iterator<Item = usize> + use<> {
 fn reserve_candidate(tab: &Tab, site: bool) -> bool {
     tab.sleep.asleep()
         && tab.can_sleep(false)
-        && tab.probe.is_some()
+        && tab.probe.as_ref().is_some_and(Probe::approved)
         && (!site || tab.usage.brief())
 }
 
@@ -434,7 +437,7 @@ impl Browser {
             .enumerate()
             .filter(|(i, t)| {
                 *i != plan.reserve
-                    && t.probe.is_some()
+                    && t.probe.as_ref().is_some_and(Probe::approved)
                     && t.sleep.asleep()
                     && t.can_sleep(*i == self.active)
             })
@@ -484,12 +487,6 @@ impl Browser {
                     }
                     return None;
                 }
-                // Presence of a pending probe is not proof that its document
-                // is disposable. Keep the grace timer until the callback arrives.
-                mixed |= site
-                    && t.probe
-                        .as_ref()
-                        .is_some_and(|p| p.cost.load(Ordering::Acquire) == KEEP);
                 static_group =
                     static_group && t.usage.brief() && t.probe.as_ref().is_some_and(Probe::cheap);
                 controllers += 1;
@@ -688,6 +685,7 @@ impl Browser {
             let tab = &self.tabs[i];
             if i == plan.reserve
                 || tab.private
+                || !tab.probe.as_ref().is_some_and(Probe::approved)
                 || !tab.sleep.asleep()
                 || !tab.can_sleep(i == self.active)
                 || now < plan.tab_due(tab, self.last_switch)
@@ -712,6 +710,19 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_positive_replies_can_schedule_a_release() {
+        let probe = Probe {
+            cost: Arc::new(AtomicU8::new(KEEP)),
+            target: destination("https://example.org/").unwrap(),
+        };
+        assert!(!probe.approved());
+        for (reply, expected) in [("0", false), ("null", false), ("1", true), ("2", true)] {
+            probe.cost.store(inspection(reply), Ordering::Release);
+            assert_eq!(probe.approved(), expected);
+        }
+    }
+
     #[test]
     fn static_visits_can_retire_while_busy_or_valuable_tabs_keep_their_budget() {
         let mut t = Tab::new(1, 0, false);

@@ -17,8 +17,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $msi = Join-Path $env:RUNNER_TEMP 'VectraHorizon-1.7.2-x64.msi'
-          Invoke-WebRequest -Uri 'https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.7.2/VectraHorizon-1.7.2-x64.msi' -OutFile $msi -TimeoutSec 60
+          $msi = Join-Path $env:RUNNER_TEMP 'VectraHorizon-1.8.0-x64.msi'
+          Invoke-WebRequest -Uri 'https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.0/VectraHorizon-1.8.0-x64.msi' -OutFile $msi -TimeoutSec 60
           ./tools/conferir_release.ps1 -Arquivo $msi | Format-List
           $copy = [IO.File]::ReadAllBytes($msi)
           $copy[1024] = $copy[1024] -bxor 1

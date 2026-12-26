@@ -133,6 +133,49 @@ pub fn eligible(selected: bool, protected: bool, audio: bool) -> bool {
     !selected && !protected && !audio
 }
 
+// VectraFlux 3.0. Count distinct background documents in the existing
+// scheduler pass. A new tab, a late navigation or a single busy renderer
+// cannot produce the signal on its own. Retain no history or site keys.
+#[derive(Default)]
+pub struct Burst {
+    recent: usize,
+    confirmed: usize,
+}
+
+impl Burst {
+    const WINDOW: Duration = Duration::from_secs(3);
+
+    pub fn observe(&mut self, elapsed: Duration, hidden: Duration, sleeping: bool) {
+        if elapsed.saturating_sub(hidden) <= Self::WINDOW {
+            self.recent += 1;
+            self.confirmed += usize::from(sleeping);
+        }
+    }
+
+    // Only an actual suspension of every other controller can qualify.
+    // A pending, refused or protected page keeps the regular grace period.
+    pub fn settled(&self, controllers: usize) -> bool {
+        self.confirmed >= 3 && self.confirmed + 1 == controllers
+    }
+
+    pub fn cap(&self, budget: Duration, rank: usize, away: bool) -> Duration {
+        if self.recent < 3 {
+            return budget;
+        }
+        // Protect an immediate return to the highest ranked document.
+        // Without focus, freeze its JS later than its siblings, keeping
+        // the entire document. Never delay memory pressure or game mode.
+        let millis = match (rank, away) {
+            (0, false) => return budget,
+            (0, true) if self.confirmed >= 2 => 750,
+            (0, true) => 1500,
+            (_, false) => 1000,
+            (_, true) => 500,
+        };
+        budget.min(Duration::from_millis(millis))
+    }
+}
+
 const MAX_WARM_SLOTS: usize = 4;
 
 fn warm_slots(state: WindowState) -> usize {
@@ -241,6 +284,10 @@ impl Mode {
             // Use the midpoint of the old one-second window. Avoid
             // near-zero deadlines and long tails during a burst.
             (true, _, 6..) => Duration::from_millis(500),
+            // A small group can still have several busy workers. Once the
+            // window loses focus, keep the top return candidate warm and
+            // suspend the other brief visits without discarding their state.
+            (true, _, 3..) if !matches!(state, WindowState::Active) => Duration::from_secs(1),
             (true, _, _) => Duration::from_secs(3),
             (false, 0, _) => Duration::from_secs(90),
             (false, _, _) => Duration::from_secs(15),
@@ -330,6 +377,44 @@ impl Mode {
 mod tests {
     use super::*;
     const NORMAL: WindowState = WindowState::Active;
+    #[test]
+    fn burst_requires_three_recent_documents_and_preserves_earlier_deadlines() {
+        let ms = Duration::from_millis;
+        let mut burst = Burst::default();
+        for hidden in [999, 1000, 3800] {
+            burst.observe(ms(4000), ms(hidden), false);
+        }
+        assert_eq!(burst.cap(ms(7000), 0, true), ms(7000));
+        assert_eq!(burst.cap(ms(3000), 1, false), ms(3000));
+        burst.observe(ms(4000), ms(3900), false);
+        assert_eq!(burst.cap(ms(7000), 0, true), ms(1500));
+        assert_eq!(burst.cap(ms(7000), 0, false), ms(7000));
+        assert_eq!(burst.cap(ms(3000), 1, false), ms(1000));
+        assert_eq!(burst.cap(ms(1000), 1, true), ms(500));
+        assert_eq!(burst.cap(ms(500), 2, false), ms(500));
+        assert_eq!(burst.cap(ms(0), 0, true), ms(0));
+    }
+    #[test]
+    fn settled_requires_recent_confirmations_for_all_other_controllers() {
+        let mut burst = Burst::default();
+        let ms = Duration::from_millis;
+        for hidden in [999, 1000, 2800] {
+            burst.observe(ms(4000), ms(hidden), true);
+        }
+        burst.observe(ms(4000), ms(3900), false);
+        assert_eq!(burst.cap(ms(7000), 0, true), ms(750));
+        assert!(!burst.settled(4));
+        assert!(!burst.settled(3));
+        let mut confirmed = Burst::default();
+        for hidden in [1000, 2800, 3900] {
+            confirmed.observe(ms(4000), ms(hidden), true);
+        }
+        assert!(confirmed.settled(4));
+        assert!(!confirmed.settled(5));
+        assert_eq!(confirmed.cap(ms(7000), 0, true), ms(750));
+        assert_eq!(confirmed.cap(ms(7000), 0, false), ms(7000));
+        assert_eq!(confirmed.cap(ms(400), 0, true), ms(400));
+    }
     #[test]
     fn eco_preserves_winners_and_ties_across_independent_pools() {
         let mut tabs = [
@@ -458,6 +543,26 @@ mod tests {
         assert_eq!(wait(Mode::Adaptive, away, false, 10, &t), s(900));
         t.visit(1);
         assert_eq!(wait(Mode::Economy, away, false, 10, &t), s(15));
+    }
+
+    #[test]
+    fn inactive_small_group_only_accelerates_brief_non_reserved_tabs() {
+        let s = Duration::from_secs;
+        let mut tab = Usage::new(0);
+        for state in [WindowState::Inactive, WindowState::Minimized(1)] {
+            for pages in 3..=5 {
+                let mode = Mode::Economy;
+                assert_eq!(mode.sleep_budget(state, 1, false, pages, &tab), s(1));
+                assert_eq!(mode.sleep_budget(state, 0, false, pages, &tab), s(15));
+                assert_eq!(mode.sleep_budget(state, 1, true, pages, &tab), s(0));
+                assert_eq!(mode.sleep_budget(NORMAL, 1, false, pages, &tab), s(3));
+            }
+        }
+        tab.visit(1);
+        assert_eq!(
+            Mode::Economy.sleep_budget(WindowState::Inactive, 1, false, 4, &tab),
+            s(3)
+        );
     }
 
     #[test]

@@ -131,11 +131,16 @@ impl Browser {
         )];
         for level in LEVELS {
             let hint = match level {
+                0 => "Sem som",
                 100 => "Original",
                 125.. => "Amplificar",
                 _ => "",
             };
-            items.push(Choice::new(&format!("{level}%"), hint).checked(level == tab.volume));
+            items.push(
+                Choice::new(&format!("{level}%"), hint)
+                    .volume_meter(level)
+                    .checked(level == tab.volume),
+            );
         }
         let Some(&percent) = choices(&items)?.checked_sub(2).and_then(|n| LEVELS.get(n)) else {
             return Ok(());

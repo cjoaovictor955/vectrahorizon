@@ -336,6 +336,9 @@ impl Driver {
     }
     fn play(&self, visible: bool) -> Result<()> {
         if visible {
+            // Open directly from the home page, then exercise the Settings route too.
+            self.command(103)?;
+            self.ui(|b| ensure(b.shell.test_style(), "personalização na página inicial"))?;
             self.command(61)?;
             self.command(103)?;
             self.ui(|b| {
@@ -572,6 +575,8 @@ impl Driver {
             )
         })?;
         if visible {
+            self.ui(|b| b.shell.test_panels())?;
+            println!("Filtro de Trabalho e paginação de Downloads com foco estável confirmados.");
             self.ui(|b| ensure(b.shell.test_paint(), "pintura localizada da nova aba"))?;
             self.ui(|b| ensure(b.shell.test_motion(), "animação nativa sob demanda"))?;
             self.ui(|b| {
@@ -1843,7 +1848,10 @@ impl Driver {
         self.until_for(
             "suspensão de dois documentos estáticos",
             Duration::from_secs(20),
-            |b| b.tabs[..2].iter().all(|t| t.sleep.asleep()),
+            |b| {
+                b.tabs[..2].iter().all(|t| t.sleep.asleep())
+                    && b.cold_deadline() == Some(b.last_switch + 30)
+            },
         )?;
         self.ui(|b| {
             let due = b.last_switch + 30;
@@ -2049,16 +2057,20 @@ impl Driver {
             Ok(())
         })?;
         self.until("suspensão do conjunto misto", |b| {
-            b.tabs[..2].iter().all(|t| t.sleep.asleep())
+            b.tabs[..2].iter().all(|t| t.sleep.asleep()) && b.cold_deadline().is_some()
         })?;
         self.ui(|b| {
             let selected = b.current().id;
             // Advance only the clock argument. The renderer confirms the
             // text field and the real suspension before either decision.
-            b.release_cold_tabs(b.now() + 91)?;
             let deadline = b
                 .cold_deadline()
                 .ok_or("rascunho bloqueou a reserva vizinha")?;
+            ensure(
+                deadline >= b.last_switch + 120,
+                "rascunho armou o temporizador de 90 segundos",
+            )?;
+            b.release_cold_tabs(b.now() + 91)?;
             b.release_cold_tabs(deadline - 1)?;
             ensure(b.tabs[1].view.is_some(), "reserva mista liberada cedo")?;
             b.release_cold_tabs_when(deadline, |_| false)?;
@@ -2067,8 +2079,16 @@ impl Driver {
                 "reserva mista liberada sem pressão",
             )?;
             b.release_cold_tabs_when(deadline, |_| true)?;
+            // Only the document with the draft remains. Repeated wake-ups
+            // must not query Windows about memory it cannot safely release.
+            let mut queried = false;
+            b.release_cold_tabs_when(deadline + 180, |_| {
+                queried = true;
+                true
+            })?;
             ensure(
-                b.tabs[0].view.is_some()
+                !queried
+                    && b.tabs[0].view.is_some()
                     && b.tabs[0].parked.is_none()
                     && b.tabs[1].view.is_none()
                     && b.tabs[1].muted

@@ -1,8 +1,10 @@
 # VectraHorizon
 
-[**↓ Baixar para Windows x64 · 1.7.2 · 3,50 MB**](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.7.2/VectraHorizon-1.7.2-x64.msi) · [Verificar o instalador](https://cjoaovictor955.github.io/vectrahorizon-updates/verificar/) · [Site](https://cjoaovictor955.github.io/vectrahorizon-updates/)
+[**↓ Baixar para Windows x64 · 1.8.0 · 3,51 MB**](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.0/VectraHorizon-1.8.0-x64.msi) · [Verificar o instalador](https://cjoaovictor955.github.io/vectrahorizon-updates/verificar/) · [Site](https://cjoaovictor955.github.io/vectrahorizon-updates/)
 
 Criei o VectraHorizon para ter um navegador minimalista que consuma pouco no meu PC. A interface nativa usa Rust e C++. As abas em espera só carregam quando você as abre. Para sites completos, o navegador usa o Microsoft Edge WebView2. Em artigos compatíveis, o leitor em Rust mostra texto e links.
+
+A 1.8.0 inclui VectraFlux 3.0, ajustes no cache do AdBlock e busca em Trabalho. [Veja os testes de desenvolvimento com uma, quatro e dez abas](https://cjoaovictor955.github.io/vectrahorizon-updates/#memoria-180).
 
 ## O que você pode conferir
 
@@ -15,13 +17,13 @@ Criei o VectraHorizon para ter um navegador minimalista que consuma pouco no meu
 
 O certificado é autoassinado. O Windows pode exibir um aviso. Mantenha o SmartScreen ativo. Se houver divergência ou dúvida sobre a origem, não execute o arquivo.
 
-Para conferir a cópia da versão 1.7.2 pelo PowerShell 7.4 ou superior no Windows, baixe o MSI do link acima e execute na raiz deste projeto, após revisar o [verificador](tools/conferir_release.ps1).
+Para conferir a cópia da versão 1.8.0 pelo PowerShell 7.4 ou superior no Windows, baixe o MSI do link acima e execute na raiz deste projeto, após revisar o [verificador](tools/conferir_release.ps1).
 
 ```powershell
-./tools/conferir_release.ps1 -Arquivo "$HOME\Downloads\VectraHorizon-1.7.2-x64.msi"
+./tools/conferir_release.ps1 -Arquivo "$HOME\Downloads\VectraHorizon-1.8.0-x64.msi"
 ```
 
-O comando usa um manifesto assinado preservado nesta revisão. Não instala o navegador nem adiciona certificados ao Windows. A verificação do pacote e os testes do código são evidências distintas. A 1.7.2 foi distribuída antes da abertura deste repositório.
+O comando usa um manifesto assinado preservado nesta revisão. Não instala o navegador nem adiciona certificados ao Windows. A verificação do pacote e os testes do código são evidências distintas.
 
 ## Compilar no Windows x64
 
@@ -42,4 +44,4 @@ A opção `dev-mcp` habilita a automação de desenvolvimento. Para navegar, use
 
 ## Licença
 
-O código original do VectraHorizon está sob a [licença MIT](LICENSE). Você pode usar, modificar e redistribuir o código, inclusive comercialmente, mantendo o aviso de direitos autorais e o texto da permissão nas cópias ou partes substanciais. [Dependências e componentes de terceiros](distribuicao/THIRD-PARTY-NOTICES.txt) mantêm suas licenças. O WebView2 é um componente externo da Microsoft.
+A [adaptação de adblock-rust](vendor/adblock/VECTRA.md) é distribuída sob MPL-2.0. O código original do VectraHorizon está sob a [licença MIT](LICENSE). Você pode usar, modificar e redistribuir o código, inclusive comercialmente, mantendo o aviso de direitos autorais e o texto da permissão nas cópias ou partes substanciais. [Dependências e componentes de terceiros](distribuicao/THIRD-PARTY-NOTICES.txt) mantêm suas licenças. O WebView2 é um componente externo da Microsoft.

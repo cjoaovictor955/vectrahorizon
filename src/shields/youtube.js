@@ -98,13 +98,26 @@
       }
     });
   }
+  // Players often read the same text through both XHR properties in one
+  // callback. Share only one short, changed string until the stack unwinds.
+  // Always invoke the native getter first (responseType, errors and reuse).
+  let recent;
+  const defer = queueMicrotask;
+  function forgetResponse() { recent = undefined; }
   for (const key of ['response', 'responseText']) {
     const read = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, key)?.get;
     if (!read) continue;
     replace(XMLHttpRequest.prototype, key, {
       get() {
         const value = read.call(this);
-        return this.readyState === 4 && endpoint.test(this.responseURL) ? filter(value) : value;
+        if (this.readyState !== 4 || !endpoint.test(this.responseURL)) return value;
+        if (recent && recent.request === this && recent.input === value) return recent.output;
+        const output = filter(value);
+        if (typeof value === 'string' && value.length <= 512 * 1024 && output !== value) {
+          if (!recent) defer(forgetResponse);
+          recent = {request: this, input: value, output};
+        }
+        return output;
       }
     });
   }

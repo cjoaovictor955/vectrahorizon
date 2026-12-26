@@ -13,6 +13,7 @@ enum Control
     NameLabel,
     Name,
     Color,
+    SearchLabel = 314,
     WindowSource = 316,
     GroupSource,
     KeepSource,
@@ -26,7 +27,10 @@ enum Control
     Swap,
     Wide,
     Half,
-    Sound
+    Sound,
+    Search,
+    ClearSearch,
+    SearchStatus
 };
 enum class Mode
 {
@@ -57,6 +61,8 @@ struct Board
 {
     HWND win{}, hover{};
     std::vector<const Row *> sections;
+    // Map each visible list row back to its zero-based index in the saved project.
+    std::vector<int> visibleLinks;
     int flags{}, *selection{};
     wchar_t *name{};
     HFONT font{};
@@ -64,7 +70,7 @@ struct Board
     int project = 0, source = 0, chosen = 0;
     Mode mode = Mode::Browse;
     std::wstring error;
-    bool replacing{}, typing{};
+    bool replacing{}, typing{}, filtered{};
     ~Board()
     {
         if (font)
@@ -98,10 +104,36 @@ struct Board
     {
         return groupColors[chosen];
     }
-    static LRESULT CALLBACK track(HWND item, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
+    static LRESULT CALLBACK track(HWND item, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR button,
                                   DWORD_PTR data) noexcept
     {
         auto &board = *reinterpret_cast<Board *>(data);
+        if (board.mode == Mode::Browse)
+        {
+            if (msg == WM_GETDLGCODE && lp && wp == VK_ESCAPE && board.filtered)
+                return DLGC_WANTMESSAGE;
+            if (msg == WM_KEYDOWN && wp == VK_ESCAPE && board.filtered)
+            {
+                SendMessage(board.win, WM_COMMAND, MAKEWPARAM(ClearSearch, BN_CLICKED), 0);
+                return 0;
+            }
+            if (msg == WM_KEYDOWN && wp == 'F' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0)
+            {
+                SetFocus(board.child(Search));
+                SendDlgItemMessage(board.win, Search, EM_SETSEL, 0, -1);
+                return 0;
+            }
+            if (msg == WM_KEYDOWN && wp == VK_DOWN && item == board.child(Search))
+            {
+                if (!board.visibleLinks.empty())
+                    SetFocus(board.child(Links));
+                return 0;
+            }
+            if (msg == WM_CHAR && (wp == ('F' & 31) || wp == VK_ESCAPE))
+                return 0;
+        }
+        if (!button)
+            return DefSubclassProc(item, msg, wp, lp);
         if (msg == WM_MOUSEMOVE && board.hover != item)
         {
             TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, item, 0};
@@ -126,8 +158,9 @@ struct Board
     {
         auto h = CreateWindowEx(0, type, text, WS_CHILD | style, 0, 0, 0, 0, win,
                                 reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandle(nullptr), nullptr);
-        if (!h || (style == (BS_OWNERDRAW | WS_TABSTOP) &&
-                   !SetWindowSubclass(h, track, 1, reinterpret_cast<DWORD_PTR>(this))))
+        const bool button = style == (BS_OWNERDRAW | WS_TABSTOP);
+        if (!h || ((style & WS_TABSTOP) &&
+                   !SetWindowSubclass(h, track, button, reinterpret_cast<DWORD_PTR>(this))))
             throw id;
     }
     void init()
@@ -149,10 +182,15 @@ struct Board
         create(WindowSource, L"Janela");
         create(GroupSource, L"Grupo");
         create(KeepSource, L"Manter links");
+        create(SearchLabel, L"Buscar", L"STATIC", SS_OWNERDRAW);
+        create(Search, L"", L"EDIT", ES_AUTOHSCROLL | WS_TABSTOP);
+        SendDlgItemMessage(win, Search, EM_SETLIMITTEXT, 256, 0);
+        create(SearchStatus, L"Ctrl+F", L"STATIC", SS_OWNERDRAW);
         create(Links, L"Links do projeto", L"LISTBOX", list);
         create(Open, L"Abrir link");
-        create(Queue, L"Abrir em espera");
         create(Remove, L"Remover link");
+        create(Queue, L"Abrir em espera");
+        create(ClearSearch, L"Limpar busca");
         create(Back, L"Cancelar");
         create(Save, L"Salvar");
         create(Split, (flags & 4) ? L"Encerrar divisão" : L"Dividir tela");
@@ -179,15 +217,28 @@ struct Board
     }
     void fillLinks()
     {
+        wchar_t query[257]{};
+        filtered = !editing() && GetWindowTextLengthW(child(Search)) > 0;
+        if (filtered && !GetDlgItemTextW(win, Search, query, 257))
+            throw Search;
         SendDlgItemMessage(win, Links, LB_RESETCONTENT, 0, 0);
+        visibleLinks.clear();
         const auto &p = active();
         for (int i = 1; i <= p.count; ++i)
         {
             const auto &l = (&p)[i];
-            add(Links, std::wstring(l.title) + l.detail + L", " + status(l.state));
+            // Rust supplies only the display host, port and path. Never search hidden URL parameters.
+            std::wstring address = std::wstring(l.title) + l.detail;
+            if (filtered && FindStringOrdinal(FIND_FROMSTART, address.c_str(), -1, query, -1, TRUE) < 0)
+                continue;
+            visibleLinks.push_back(i - 1);
+            add(Links, address + L", " + status(l.state));
         }
-        if (p.count)
+        if (!visibleLinks.empty())
             SendDlgItemMessage(win, Links, LB_SETCURSEL, 0, 0);
+        const std::wstring count =
+            filtered ? std::to_wstring(visibleLinks.size()) + L" de " + std::to_wstring(p.count) : L"Ctrl+F";
+        SetDlgItemTextW(win, SearchStatus, count.c_str());
     }
     void place()
     {
@@ -211,6 +262,7 @@ struct Board
         if (!font)
             throw 1;
         SendDlgItemMessage(win, Name, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        SendDlgItemMessage(win, Search, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         SendDlgItemMessage(win, Projects, LB_SETITEMHEIGHT, 0, px(54));
         SendDlgItemMessage(win, Links, LB_SETITEMHEIGHT, 0, px(46));
     }
@@ -244,9 +296,9 @@ struct Board
         show(NewProject, 30, 116, 205, 38, sections.size() > 2,
              view && sections.size() < 26 && sections[0]->count);
         show(Projects, 25, 164, 215, px(54) * 5 > px(270) ? 271 : 270, sections.size() > 2, view);
-        show(EditProject, 603, 98, 78, 32, view);
-        show(Erase, 689, 98, 78, 32, view);
-        show(Append, 609, 139, 158, 32, view, append);
+        show(EditProject, 603, 94, 78, 32, view);
+        show(Erase, 689, 94, 78, 32, view);
+        show(Append, 609, 140, 158, 36, view, append);
         show(NameLabel, 283, 91, 195, 20, edit);
         show(Name, 296, 122, 202, 23, edit, !replacing);
         for (int k = 0; k < 6; ++k)
@@ -263,13 +315,18 @@ struct Board
              !replacing && sections[0]->count > 0);
         show(GroupSource, creating() ? 521 : 579, 159, creating() ? 245 : 187, 34, edit,
              !replacing && sections[1]->count > 0);
-        show(Links, 282, edit ? 205 : 188, 484, 4 * px(46) > px(184) ? 186 : 184, p.count > 0, !confirm);
-        show(Open, 281, 398, 119, 39, view);
-        show(Remove, 410, 398, 132, 39, view, p.count > 1);
+        show(SearchLabel, 291, 145, 56, 26, view);
+        show(Search, 353, 147, 163, 23, view);
+        show(SearchStatus, 518, 145, 70, 26, view);
+        const bool results = !visibleLinks.empty();
+        show(Links, 282, edit ? 205 : 188, 484, 4 * px(46) > px(184) ? 186 : 184, results, !confirm);
+        show(Open, 281, 398, 119, 39, view, results);
+        show(Remove, 410, 398, 132, 39, view, results && p.count > 1);
         SetDlgItemText(win, Queue,
                        missing ? (L"Abrir em espera  ·  " + std::to_wstring(missing)).c_str()
                                : L"Já estão na janela");
-        show(Queue, 552, 398, 215, 39, view, missing > 0);
+        show(Queue, 552, 398, 215, 39, view && !filtered, missing > 0);
+        show(ClearSearch, 552, 398, 215, 39, view && filtered);
         show(Back, 444, 398, 128, 39, !view);
         SetDlgItemText(win, Save,
                        confirm      ? (mode == Mode::DeleteProject ? L"Apagar projeto" : L"Remover link")
@@ -317,10 +374,10 @@ struct Board
                 id = Save;
             else if (id == Projects)
             {
-                SetFocus(child(Links));
+                SetFocus(child(visibleLinks.empty() ? Search : Links));
                 return;
             }
-            else if (id == Links)
+            else if (id == Links || id == Search)
                 id = editing() ? Save : Open;
             if (id == IDCANCEL || id == Back)
             {
@@ -345,6 +402,17 @@ struct Board
             id = Open;
             event = 0;
         }
+        if (id == Search && mode == Mode::Browse)
+        {
+            if (event == EN_CHANGE)
+            {
+                fillLinks();
+                refresh();
+            }
+            else if (event == EN_SETFOCUS || event == EN_KILLFOCUS)
+                InvalidateRect(win, nullptr, FALSE);
+            return;
+        }
         if (id == Name && (event == EN_SETFOCUS || event == EN_KILLFOCUS || event == EN_CHANGE))
         {
             if (event == EN_CHANGE)
@@ -362,6 +430,12 @@ struct Board
         auto item = child(id);
         if (event || !item || !IsWindowEnabled(item) || !(GetWindowLong(item, GWL_STYLE) & WS_VISIBLE))
             return;
+        if (id == ClearSearch)
+        {
+            SetFocus(child(Search));
+            SetDlgItemTextW(win, Search, L"");
+            return;
+        }
         if (id >= Color && id < Color + 6)
         {
             chosen = id - Color;
@@ -395,7 +469,8 @@ struct Board
             return;
         }
         selection[0] = project;
-        selection[1] = int(SendDlgItemMessage(win, Links, LB_GETCURSEL, 0, 0));
+        const auto row = size_t(SendDlgItemMessage(win, Links, LB_GETCURSEL, 0, 0));
+        selection[1] = row < visibleLinks.size() ? visibleLinks[row] : -1;
         selection[2] = chosen;
         int code = 0;
         switch (id)
@@ -538,21 +613,36 @@ struct Board
             }
             else
             {
-                c.label(p.title, 280, 92, 310, 40, 21, ink, true, false);
+                c.label(p.title, 280, 83, 310, 31, 20, ink, true, false);
                 int present = 0;
                 for (int i = 1; i <= p.count; ++i)
                     if ((&p)[i].state & 3)
                         ++present;
                 std::wstring summary =
                     quantity(p.count) + L"   /   " + std::to_wstring(present) + L" na janela";
-                c.label(summary.c_str(), 282, 134, 317, 24, 13, art::muted, false, false);
-                c.box(285, 165, 286, 4, 2, stroke);
-                c.box(285, 165, 286.f * float(present) / float(p.count), 4, 2, ink);
+                c.label(summary.c_str(), 282, 112, 199, 22, 13, art::muted, false, false);
+                c.box(490, 121, 94, 4, 2, stroke);
+                c.box(490, 121, 94.f * float(present) / float(p.count), 4, 2, ink);
                 if (confirming())
                 {
+                    c.label(mode == Mode::DeleteProject ? L"Todos os links deste projeto serão removidos."
+                                                        : L"Somente o link selecionado será removido.",
+                            282, 139, 484, 36, 14, rose, false, false);
                     c.label(mode == Mode::DeleteProject ? L"Apagar projeto?" : L"Remover link?", 280, 391,
                             156, 28, 15, rose, true, false);
                     c.label(L"As abas ficam abertas.", 280, 416, 159, 20, 12, art::muted, false, false);
+                }
+                else
+                {
+                    const bool focus = GetFocus() == child(Search);
+                    c.box(282, 140, 315, 36, 9, art::field, focus ? ink : 0xff4e6380);
+                    if (visibleLinks.empty())
+                    {
+                        c.globe(524, 242, ink);
+                        c.label(L"Nenhum link encontrado", 284, 267, 480, 32, 17, art::white, true);
+                        c.label(L"Busque pelo domínio ou pelo caminho do link.", 284, 300, 480, 24,
+                                14, art::muted);
+                    }
                 }
             }
             c.label(L"TELA E SOM", 31, 458, 185, 21, 11, art::muted, true, false);
@@ -560,11 +650,13 @@ struct Board
                 c.label((flags & 2) ? L"Trabalhe com dois sites lado a lado."
                                     : L"Abra dois sites comuns para dividir a tela.",
                         193, 483, 366, 37, 13, art::muted, false, false);
-            c.label(error.empty()
-                        ? L"Somente links comuns, com parâmetros. Abas privadas e VPN ficam de fora."
-                        : error.c_str(),
+            c.label(!error.empty() ? error.c_str()
+                    : GetFocus() == child(Search)
+                        ? L"Busque pelo domínio ou caminho. Enter abre o link selecionado."
+                        : L"Somente links comuns, com parâmetros. Abas privadas e VPN ficam de fora.",
                     28, 529, 590, 25, 12, error.empty() ? art::muted : rose, false, false);
-            c.label(L"Tab   •   Setas   •   Esc", 600, 529, 172, 25, 12, art::muted, false, false,
+            c.label(filtered && !confirming() ? L"Esc para limpar a busca" : L"Tab   •   Setas   •   Esc",
+                    600, 529, 172, 25, 12, art::muted, false, false,
                     L"Segoe UI", true);
         }
         BitBlt(dc, 0, 0, px(width), px(height), frame.dc, 0, 0, SRCCOPY);
@@ -584,9 +676,12 @@ struct Board
                 return;
             const bool proj = id == Projects;
             const auto &p = active();
-            if ((proj && d.itemID + 2 >= sections.size()) || (!proj && int(d.itemID) >= p.count))
+            if ((proj && d.itemID + 2 >= sections.size()) || (!proj && d.itemID >= visibleLinks.size()))
                 return;
-            const auto &row = proj ? *sections[d.itemID + 2] : (&p)[d.itemID + 1];
+            const int link = proj ? 0 : visibleLinks[d.itemID] + 1;
+            if (link > p.count)
+                return;
+            const auto &row = proj ? *sections[d.itemID + 2] : (&p)[link];
             if (proj)
                 ink = groupColors[row.state];
             const auto fill = down ? art::Horizon::mix(panel, ink, .17f) : proj ? panel : 0xff17263e;
@@ -601,7 +696,7 @@ struct Board
             }
             else
             {
-                c.label(std::to_wstring(d.itemID + 1).c_str(), x + 4, y, 32, h, 12, ink, true);
+                c.label(std::to_wstring(link).c_str(), x + 4, y, 32, h, 12, ink, true);
                 c.label(row.title, x + 39, y + 2, w - 164, 23, 14, art::white, true, false);
                 c.label(row.detail, x + 39, y + 22, w - 164, 20, 12, art::muted, false, false);
                 auto tone = (row.state & 1) ? mint : (row.state & 2) ? 0xffffc37d : art::muted;
@@ -610,10 +705,19 @@ struct Board
             }
             return;
         }
-        const auto base = (id == IDCANCEL || id >= Split) ? bg : panel;
+        const auto base = (id == IDCANCEL || (id >= Split && id <= Sound)) ? bg : panel;
         c.g.Clear(base);
         wchar_t text[96]{};
         GetWindowText(d.hwndItem, text, 96);
+        if (id == SearchLabel || id == SearchStatus)
+        {
+            c.g.Clear(art::field);
+            if (id == SearchLabel)
+                c.label(text, 0, 0, w, h, 13, ink, true);
+            else
+                c.label(text, 0, 0, w, h, 12, filtered ? ink : art::muted, true, false, L"Segoe UI", true);
+            return;
+        }
         if (id == NameLabel)
         {
             c.label(text, 0, 0, w, h, 12, art::muted, true, false);
@@ -640,7 +744,8 @@ struct Board
         }
         if (id == Save && (confirming() || replacing))
             ink = rose;
-        const bool primary = !disabled && (id == Save || id == Queue || id == NewProject);
+        const bool primary = !disabled && (id == Save || id == Queue || id == NewProject ||
+                                           (id == Open && filtered));
         const bool checked = id == WindowSource + source;
         auto fill = disabled  ? 0xff19273c
                     : primary ? ink
