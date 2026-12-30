@@ -22,9 +22,24 @@ Na [revisão publicada](https://github.com/cjoaovictor955/vectrahorizon/tree/v1.
 
 As duas configurações Rust compartilham casos. São 692 execuções, com repetições. A validação local incluiu o verificador do PowerShell e o do site. Ambos aceitaram o MSI original e rejeitaram uma cópia com um byte alterado. Veja as [execuções do GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions/workflows/verificar.yml) para acompanhar a verificação independente do Windows e do pacote.
 
+## Conferência do executável da 1.9.0
+
+O executável extraído do arquivo `payload.cab` do MSI foi comparado sem executar o instalador. As seis seções PE conferiram com o executável de produção que entrou no empacotamento. Em seguida, recompilei a [revisão do código](https://github.com/cjoaovictor955/vectrahorizon/tree/52194ee01af28fe0b5cd42c9ba12e74bb0f98f3a) em outra pasta, com o mesmo canal, ferramenta e cache de compilação. O [comparador](tools/comparar_secoes.ps1) e a contagem de bytes por seção deram os seguintes resultados.
+
+| Seção | Bytes comparados | Bytes diferentes na recompilação |
+|---|---:|---:|
+| `.text` | 6.752.256 | 0 |
+| `.rdata` | 2.643.456 | 22 |
+| `.data` | 29.184 | 12 |
+| `.pdata` | 313.856 | 0 |
+| `.rsrc` | 31.744 | 0 |
+| `.reloc` | 58.880 | 0 |
+
+A seção de código `.text` teve SHA-256 `B39B41EB81F2BCC17973D5ACD7F531C95A071867A46F17C00ACAE2FFA3A17CD5` nas duas cópias. As diferenças em `.rdata` estão em três registros de hora da compilação e no identificador após `RSDS`. As diferenças em `.data` estão nos nomes de tipo gerados pelo compilador para `Control` e `LinkTarget`. O teste não cobre os cabeçalhos, a tabela de certificados ou dados anexados. A recompilação não reproduziu o arquivo inteiro byte a byte. A instalação no Windows e a segurança do código exigem verificações próprias.
+
 ## Comparação local da 1.7.2
 
-**Registro histórico.** Esta comparação de seções do executável vale apenas para a 1.7.2. Ela não foi repetida para a 1.9.0.
+**Registro histórico.** Esta comparação de seções do executável vale apenas para a 1.7.2. Na 1.9.0, o arquivo usado na conferência foi extraído diretamente do MSI.
 
 Em 23/12/2026, uma compilação limpa com Rust 1.100.1, MSVC x64 e o canal oficial foi comparada ao executável instalado pelo MSI. O código de produção corresponde à [primeira publicação das fontes](https://github.com/cjoaovictor955/vectrahorizon/tree/c6f458c5621f9d56bcb687ce5d359c4162213a9b). A correção posterior em `src/updates.rs` afeta apenas um teste compilado com `cfg(test)`.
 
