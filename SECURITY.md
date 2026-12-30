@@ -2,13 +2,29 @@
 
 ## O que é verificável
 
-A [versão 1.9.0](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.9.0/VectraHorizon-1.9.0-x64.msi) tem 3.616.768 bytes. Seu SHA-256 é `0AB57EAFF7E0BB94A755EDE90FEFF3073F8193635D8891EF89E273757AC5E2B0`.
+A [versão 1.9.1](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.9.1/VectraHorizon-1.9.1-x64.msi) tem 3.620.864 bytes. Seu SHA-256 é `03E86A66A1FE771CD5915AFCBB241E6D5339F41857C8ED62DEAE3A69CBFC09A3`.
 
-O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [manifesto da 1.9.0](distribuicao/1.9.0.vhu) com a [chave pública](src/update-key.blob) que o [atualizador incorpora](src/updates.rs) e verifica a assinatura Authenticode do MSI. O certificado de assinatura do MSI tem impressão SHA-256 `24A5109461D971A27BF78A24920EE5D8FCED186A2A032EE8543B9847D5742967`. A verificação local admite a raiz autoassinada esperada, sem alterar a confiança do sistema.
+O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [manifesto da 1.9.1](distribuicao/1.9.1.vhu) com a [chave pública](src/update-key.blob) que o [atualizador incorpora](src/updates.rs) e verifica a assinatura Authenticode do MSI. O certificado de assinatura do MSI tem impressão SHA-256 `24A5109461D971A27BF78A24920EE5D8FCED186A2A032EE8543B9847D5742967`. A verificação local admite a raiz autoassinada esperada, sem alterar a confiança do sistema.
 
 O verificador web calcula o hash no seu dispositivo e valida o manifesto do canal atual. O PowerShell verifica também o certificado do Windows. Confira o código e compare a chave com uma cópia que você já conheça. Se o mesmo servidor fornecer o arquivo e o verificador, o resultado depende também da confiança nesse servidor.
 
 Esses controles detectam alterações do arquivo. Não certificam a identidade civil do autor, a ausência de falhas ou a correspondência integral entre o código atual e o instalador publicado. Os testes do GitHub executam o código da revisão indicada. Você pode revisar o código e compilar sua própria cópia.
+
+## Testes da 1.9.1
+
+Na [versão 1.9.1](https://github.com/cjoaovictor955/vectrahorizon/tree/v1.9.1), os seguintes testes foram executados localmente no Windows com perfis temporários. As suítes de Rust compartilham casos e não devem ser somadas como testes diferentes.
+
+| Verificação | Resultado local |
+|---|---|
+| Rust em produção | 324 aprovados, nenhum ignorado |
+| Rust com todas as funcionalidades | 322 aprovados, nenhum ignorado |
+| JavaScript e WebAssembly, incluindo webmail de teste | 66 aprovados, nenhum ignorado |
+| AdBlock em duas rodadas com 24 listas | 8 de 8 bloqueados e 13 de 13 recursos legítimos carregados em cada rodada |
+| Manifesto e instalador | Arquivo original aceito e uma cópia com um byte alterado recusada |
+
+Em quatro ensaios de confirmação de login, a aba da 1.9.1 pôde executar a tarefa de confirmação enquanto estava oculta. A aba da 1.9.0 já estava suspensa e aguardou o retorno nas quatro sessões. O [ensaio](tools/medir_login.py) usa duas páginas locais e não autentica contas reais. A exceção à suspensão é temporária e pode manter mais memória em uso durante a espera. O navegador continua verificando as navegações e os redirecionamentos.
+
+O [teste da moldura](tools/testar_moldura.py) verifica a janela de desenvolvimento no monitor secundário. O [teste do webmail](tools/testar_webmail.cjs) usa uma caixa de entrada com dados sintéticos. A validação de uma página de amostra não garante compatibilidade com todos os sites.
 
 ## Testes da 1.9.0
 
@@ -83,7 +99,7 @@ O WebView2 e os recursos de proteção do Windows podem fazer conexões própria
 Para um erro sem dados sensíveis, [abra uma issue](https://github.com/cjoaovictor955/vectrahorizon/issues). Informe versão, passos mínimos e resultado esperado. Não publique dados de perfil, endereços privados, cookies, chaves ou detalhes que exponham outras pessoas.
 
 
-## Limites da proteção na 1.9.0
+## Limites da proteção na 1.9.1
 
 O navegador recusa endereços HTTP e HTTPS com identificação ambígua do servidor. Ao salvar ou restaurar abas e ao registrar abas recém-fechadas, descarta links com parâmetros conhecidos como `access_token`, `id_token` ou `code` acompanhado de `state`. Isso não cobre segredos arbitrários, favoritos salvos manualmente, cookies do site ou registros anteriores. A classificação do nome do download não examina o conteúdo. Mantenha o antivírus e o WebView2 atualizados.
 

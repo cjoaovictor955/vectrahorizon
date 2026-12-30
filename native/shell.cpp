@@ -241,7 +241,9 @@ struct Hit
     int action;
     std::uint64_t id{};
 };
-constexpr int header = 92;
+#include "frame.hpp"
+constexpr int header = 82;
+constexpr float addressY = 45, addressH = 31, navigationY = addressY + addressH / 2;
 constexpr int readingTop = 136;
 constexpr std::array modes{L"Economia", L"Adaptativo", L"Desempenho"};
 constexpr std::array sites{L"Google", L"YouTube", L"GitHub", L"Leitura"};
@@ -265,6 +267,19 @@ bool motionAllowed() noexcept
 struct Shell
 {
     HWND root{}, panel{}, edit{}, destination{}, sheet{}, focusedField{};
+    WindowRail rail;
+    float toolEdge() const { return w - (rail.enabled ? WindowRail::reserve : 0.f); }
+    int frameHit(LPARAM lp) const
+    {
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (!rail.enabled || !ScreenToClient(root, &p) || p.y < 0 || p.y >= px(43) || scale <= 0)
+            return HTCLIENT;
+        const float a = p.x / scale, b = p.y / scale;
+        if (const auto button = WindowRail::button(a, b, w))
+            return button;
+        // No tab, toolbar button or link ever doubles as a drag surface.
+        return (locked || (!floating() && !hit(a, b))) ? HTCAPTION : HTCLIENT;
+    }
     std::vector<Hit> sheetHits;
     float sheetWidth{}, sheetHeight{}, sheetLeft{}, sheetTop{}, sheetScale{};
     ULONGLONG revealStart{};
@@ -527,7 +542,8 @@ struct Shell
     {
         const bool hot = hover == ResetZoom;
         const auto color = zoom == 100 ? 0xffaabedb : 0xffa7d6ff;
-        c.box(left, top, 51, 25, 9, hot ? 0xff354c70 : zoom == 100 ? 0xff202e48 : 0xff223f61);
+        if (hot || zoom != 100)
+            c.box(left, top + 1, 51, 23, 7, hot ? 0xff354c70 : 0xff223f61);
         wchar_t percent[12]{};
         swprintf_s(percent, L"%d%%", zoom);
         c.label(percent, left, top - 1, 51, 25, 12, hot ? art::white : color, zoom != 100);
@@ -556,17 +572,17 @@ struct Shell
     }
     bool compactMode() const
     {
-        return w >= 865 && !pending && w - 477 < (slots() - pinCount) * 90.f + pinCount * Strip::pinnedWidth;
+        return toolEdge() >= 865 && !pending && toolEdge() - 477 < (slots() - pinCount) * 90.f + pinCount * Strip::pinnedWidth;
     }
     // Condense both ends of the toolbar together. Keep the same geometry for
     // painting, hit tests, tab reordering and the overflow menu anchor.
     bool narrowTools() const
     {
-        return w < 865 && slots() > 2;
+        return toolEdge() < 505 || (toolEdge() < 865 && slots() > 2);
     }
     float dnsLeft() const
     {
-        return w - (narrowTools() ? 187.f : w < 865 ? 259.f : compactMode() ? 296.f : 383.f);
+        return toolEdge() - (narrowTools() ? 187.f : toolEdge() < 865 ? 259.f : compactMode() ? 296.f : 383.f);
     }
     int px(float v) const
     {
@@ -1000,6 +1016,20 @@ struct Shell
         SetFocus(edit);
         SendMessage(edit, EM_SETSEL, 0, -1);
     }
+    // The address belongs to a separate EDIT child. On a normal site-to-site
+    // switch it still receives the new URL. Reuse only the surrounding paint
+    // when both documents have the same controls and no structural change.
+    bool sameWebBar(int next, bool nextLoading, bool nextReadable) const
+    {
+        if (full() || site[0] || page || guarded || orderDirty || toolsChanged ||
+            drag.id || landing.id || focusedField || hover || keyFocus || hits.empty() ||
+            addressFailed || loading != nextLoading || readable != nextReadable ||
+            active < 0 || active >= int(tabs.size()) || next < 0 || next >= int(tabs.size()))
+            return false;
+        const int from = tabs[active].flags, to = tabs[next].flags;
+        constexpr int otherView = 4 | 8 | 256 | 4096; // private, reader, interrupted, VPN
+        return !((from | to) & otherView) && !((from ^ to) & 2); // keep-awake pin
+    }
     RECT tabDamage() const
     {
         // With all tabs still at their preferred width, appending after the
@@ -1051,7 +1081,7 @@ struct Shell
             (home || width == w - (bookButton() && !reader() ? 242.f : 201.f)) && px(h) == rect.bottom &&
             font)
         {
-            if (previousTab >= 0 && home)
+            if (previousTab >= 0 && (home || layoutKind == Layout::Web))
             {
                 // VectraFlux: keep the Windows damage region disjoint. Include the
                 // divider immediately before each selection and the accent below.
@@ -1062,7 +1092,7 @@ struct Shell
                     InvalidateRect(panel, &part, FALSE);
                 }
             }
-            else if (tabsOnly && layoutKind == Layout::Start && !toolsChanged)
+            else if (tabsOnly && (layoutKind == Layout::Start || layoutKind == Layout::Web) && !toolsChanged)
             {
                 // Include the new-tab button and overflow count. The logo and
                 // stationary tools have their own hover/notification damage.
@@ -1080,7 +1110,7 @@ struct Shell
         lastPrivateRoute = privateRoute;
         if (!font || scale != dpi)
         {
-            auto next = CreateFont(-int(std::lround(16 * dpi)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            auto next = CreateFont(-int(std::lround(14 * dpi)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                    CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             if (!next)
@@ -1097,7 +1127,9 @@ struct Shell
         h = float(rect.bottom) / scale;
         width = home ? std::min(636.f, w - 64) : w - (bookButton() && !reader() ? 242.f : 201.f);
         x = home ? (w - width) / 2 : 132;
-        y = home ? std::max(144.f, h * .335f - 21) : 49;
+        // A whole logical origin keeps the search lens on the same samples
+        // across the full and banded GDI+ paths at fractional display scales.
+        y = home ? std::max(144.f, std::round(h * .335f - 21)) : addressY;
         ShowWindow(edit, page == 3 || locked || appBar() ? SW_HIDE : SW_SHOWNOACTIVATE);
         if (destination)
         {
@@ -1108,7 +1140,7 @@ struct Shell
         }
         SetWindowPos(panel, HWND_TOP, 0, 0, rect.right, full() ? rect.bottom : px(barHeight()),
                      SWP_NOACTIVATE);
-        MoveWindow(edit, px(x + (home ? 49.f : 40.f)), px(y + (home ? 17.f : 7.f)), px(editWidth()), px(23),
+        MoveWindow(edit, px(x + (home ? 49.f : 40.f)), px(y + (home ? 19.f : 6.f)), px(editWidth()), px(20),
                    TRUE);
         redraw();
         return placeSheet();
@@ -1136,6 +1168,7 @@ struct Shell
         if (locked)
         {
             c.g.Clear(Color(0xff100f20));
+            rail.paint(c, root, w);
             c.lock(w / 2, h / 2 - 62, 2, 0xffccb3ff);
             c.label(L"Aba privada oculta", 0, h / 2 - 28, w, 38, 23, white, true);
             c.label(L"O conteúdo foi ocultado ao sair da janela.", 0, h / 2 + 14, w, 25, 14, muted);
@@ -1148,7 +1181,8 @@ struct Shell
         // Keep antialiased outer edges outside the client. A partial paint
         // may have no wallpaper underneath, or may reuse the previous slice.
         c.g.FillRectangle(&bg, -1.f, -1.f, w + 2, home || page == 3 ? 44.f : float(header + 1));
-        c.logo(24, 21, .46f);
+        rail.paint(c, root, w);
+        c.logo(23, 21, .39f);
         if (appBar())
         {
             auto control = [&](float cx, int action) {
@@ -1271,19 +1305,24 @@ struct Shell
                 : floatingTab
                     ? (privacy() ? 0xff443259 : 0xff263e61)
                     : Horizon::mix(hot ? Horizon::mix(base, 0xff192841, hoverLevel) : base, tint, weight);
+            // Keep the drag pitch and pointer targets stable. Only the
+            // painted surface retreats, including pinned and moving tabs.
+            constexpr float gutter = 2.f;
+            const float face = tw - 4 - 2 * gutter;
+            const float radius = float(custom::current.radius);
             if (floatingTab && drag.moving)
-                c.box(tx + 1, 9, tw - 4, 28, 8, 0x8c020713);
+                c.box(tx + gutter, 10, face, 27, radius, 0x8c020713);
             if (weight > 0 || hot || opening || floatingTab || pinned)
             {
                 const float inset = opening ? 6 * (1 - u) : 0;
-                c.box(tx, 7 + inset, tw - 4, 28 - 2 * inset, float(custom::current.radius), surface,
+                c.box(tx + gutter, 7.5f + inset, face, 27 - 2 * inset, radius, surface,
                       pairing       ? 0xff7be0bc
                       : floatingTab ? 0xff98c6ff
                       : pinned      ? 0xff394f70
                                     : 0);
             }
             else if (slot + 1 < start + shown && i + 1 != active)
-                c.line(tx + tw - 2, 15, tx + tw - 2, 28, 0xff2a3751, 1);
+                c.line(tx + tw - 2, 16, tx + tw - 2, 26, 0xff263249, 1);
             if (tab.group)
                 c.line(tx + 3, 6, tx + tw - 7, 6, groupColors[tab.group->color], 2);
             if (!current && (tab.flags & (gameTab | splitTab)))
@@ -1306,7 +1345,7 @@ struct Shell
                                    !(tab.flags & (1 | 2 | 4 | 8 | 16 | 64 | 4096)) &&
                                    !(custom::current.icons && tab.icon);
             const bool iconOnly = pinned || tw < (close ? 78.f : 60.f) + audioWidth;
-            const float sx = iconOnly ? tx + (tw - (close ? 28 : 4) - audioWidth) * .5f : tx + 12 + 2 * inset;
+            const float sx = iconOnly ? tx + (tw - (close ? 28 : 4) - audioWidth) * .5f : tx + 13 + 3 * inset;
             if (audio)
             {
                 const bool solo = (tab.flags & focusedSound) != 0;
@@ -1351,7 +1390,7 @@ struct Shell
                 c.pin(sx, 21, .82f, blue);
             else if (!titleOnly)
                 c.dot(sx, 21, 3.5f, blue);
-            const float offset = titleOnly ? 9.f : 22 + 4 * inset;
+            const float offset = titleOnly ? 11.f : 23 + 5 * inset;
             const float labelWidth = tw - offset - (close ? 28.f : 7.f) - audioWidth;
             if (!iconOnly)
             {
@@ -1363,7 +1402,7 @@ struct Shell
                             ? (((tab.flags >> 13) & 3) ? L"VectraVPN · Tor" : L"VectraVPN · WARP")
                         : shortHome ? L"Nova"
                                     : tab.title.c_str(),
-                        tx + offset, 4, labelWidth, 33, 13, Horizon::mix(surface, ink, fade), false, false,
+                        tx + offset, 4, labelWidth - 2, 33, 12.5f, Horizon::mix(surface, ink, fade), false, false,
                         current ? L"Segoe UI Semibold" : L"Segoe UI");
             }
             if (close)
@@ -1379,7 +1418,7 @@ struct Shell
         auto button = [&](float bx, float by, int action) {
             hits.push_back({bx - 17, by - 17, 34, 34, action});
             if (hover == action)
-                c.box(bx - 15, by - 15, 30, 30, 10, Horizon::mix(base, 0xff323f58, hoverLevel));
+                c.dot(bx, by, 14, Horizon::mix(base, 0xff323f58, hoverLevel));
             if (action == New)
             {
                 const float r = 5.5f + (hover == New ? hoverLevel : 0);
@@ -1395,11 +1434,11 @@ struct Shell
                 c.book(bx, by, .86f);
             }
             else if (action == Back || action == Forward)
-                c.arrow(bx, by, action == Back ? -1.f : 1.f, white);
+                c.arrow(bx, by, action == Back ? -.84f : .84f, 0xffd4dff1);
             else
                 c.reload(bx, by, action == Stop, white);
         };
-        button(plus + 15, 21, New);
+        button(plus + 17, 21, New);
         if (linkOver && !locked && !page)
         {
             const float wide = std::min(226.f, dnsX - 60);
@@ -1418,6 +1457,7 @@ struct Shell
             c.line(left + 34, 24, left + 38, 20, 0xffadc6f5, 1.4f);
             hits.push_back({left, 5, 44, 32, ListTabs});
         }
+        const float right = toolEdge();
         const auto shieldColor = paused ? 0xffffc68f : 0xff8fe8ca;
         if (narrowTools())
         {
@@ -1426,7 +1466,7 @@ struct Shell
                 const float cx = dnsX + 17 + index * 36;
                 hits.push_back({cx - 17, 4, 34, 34, action});
                 if (selected || hover == action)
-                    c.box(cx - 16, 5, 32, 32, 10, selected ? surface : Horizon::mix(base, surface, hoverLevel));
+                    c.dot(cx, 21, 14, selected ? surface : Horizon::mix(base, surface, hoverLevel));
                 return cx;
             };
             const auto net = compactButton(0, Dns, page == 5 || dnsWaiting, 0xff243653);
@@ -1445,7 +1485,7 @@ struct Shell
         else
         {
             if (page == 5 || hover == Dns || dnsWaiting)
-                c.box(dnsX, 6, 62, 30, 9,
+                c.box(dnsX + 1, 7, 60, 28, 12,
                       dnsWaiting ? 0xff463729 : Horizon::mix(base, 0xff243653, page == 5 ? 1.f : hoverLevel));
             const auto tint =
                 dnsWaiting ? 0xffffc46c : (dnsSelected > 0 && !dnsWindows ? 0xff80e8cb : 0xff93baff);
@@ -1455,68 +1495,68 @@ struct Shell
             if (compactMode())
             {
                 if (hover == PowerMode)
-                    c.box(w - 230, 5, 34, 32, 9, Horizon::mix(base, 0xff243653, hoverLevel));
-                c.gauge(w - 213, 21, mode);
-                hits.push_back({w - 230, 5, 34, 32, PowerMode});
+                    c.dot(right - 213, 21, 14, Horizon::mix(base, 0xff243653, hoverLevel));
+                c.gauge(right - 213, 21, mode);
+                hits.push_back({right - 230, 5, 34, 32, PowerMode});
             }
-            else if (w >= 865)
+            else if (right >= 865)
             {
                 const bool waiting = pending && page == 0;
                 if (waiting || hover == PowerMode)
-                    c.box(w - 311, 6, 116, 30, 9,
+                    c.box(right - 311, 7, 114, 28, 12,
                           waiting ? 0xff423221 : Horizon::mix(base, 0xff243653, hoverLevel));
                 if (waiting)
-                    c.dot(w - 299, 21, 3.5f, 0xffffbf6d);
+                    c.dot(right - 299, 21, 3.5f, 0xffffbf6d);
                 else
-                    c.gauge(w - 299, 21, mode);
-                c.label(waiting ? L"Salvar arquivo" : modes[mode], w - 286, 7, 89, 26, 12,
+                    c.gauge(right - 299, 21, mode);
+                c.label(waiting ? L"Salvar arquivo" : modes[mode], right - 286, 7, 89, 26, 12,
                         waiting ? 0xffffcf90 : 0xffc7d7ef, false, false);
-                hits.push_back({w - 311, 6, 116, 30, waiting ? Downloads : PowerMode});
+                hits.push_back({right - 311, 6, 116, 30, waiting ? Downloads : PowerMode});
             }
-            c.line(w - 192, 13, w - 192, 29, 0xff344158, 1);
+            c.line(right - 192, 13, right - 192, 29, 0xff344158, 1);
             auto tool = [&](float cx, int action, bool selected) {
                 hits.push_back({cx - 17, 4, 34, 34, action});
                 if (hover == action || selected)
-                    c.box(cx - 15, 6, 30, 30, 9,
+                    c.dot(cx, 21, 14,
                           selected ? 0xff39304e : Horizon::mix(base, 0xff2b364c, hoverLevel));
             };
-            tool(w - 171, Private, privacy());
-            c.lock(w - 171, 21, .94f, privacy() ? 0xffdfc2ff : 0xffc1b3e0);
-            tool(w - 133, Downloads, page == 1 || page == 3);
-            c.download(w - 133, 21, .9f, downloads ? 0xff9ec8ff : 0xffcbd7ef);
+            tool(right - 171, Private, privacy());
+            c.lock(right - 171, 21, .94f, privacy() ? 0xffdfc2ff : 0xffc1b3e0);
+            tool(right - 133, Downloads, page == 1 || page == 3);
+            c.download(right - 133, 21, .9f, downloads ? 0xff9ec8ff : 0xffcbd7ef);
             if (downloads)
             {
-                c.dot(w - 124, 12, 8, pending ? 0xffffc994 : 0xff6e9eff);
-                c.label(downloads > 9 ? L"+" : std::to_wstring(downloads).c_str(), w - 132, 3, 16, 17, 10,
+                c.dot(right - 124, 12, 8, pending ? 0xffffc994 : 0xff6e9eff);
+                c.label(downloads > 9 ? L"+" : std::to_wstring(downloads).c_str(), right - 132, 3, 16, 17, 10,
                         0xff091528, true);
             }
-            c.box(w - 109, 7, 60, 28, 14,
+            c.box(right - 109, 7, 60, 28, 14,
                   paused ? 0xff412c27
                   : hover == Protection || page == 2
                       ? Horizon::mix(0xff112d33, 0xff1e4545, page == 2 ? 1.f : hoverLevel)
                       : 0xff112d33);
             if (hover == Protection)
-                c.label(L"AdBlock", w - 109, 6, 60, 29, 12, shieldColor, true);
+                c.label(L"AdBlock", right - 109, 6, 60, 29, 12, shieldColor, true);
             else
             {
-                c.shield(w - 93, 21, .85f, shieldColor);
+                c.shield(right - 93, 21, .85f, shieldColor);
                 c.label(paused         ? L"–"
                         : !blocked     ? L"0"
                         : blocked > 99 ? L"99+"
                                        : std::to_wstring(blocked).c_str(),
-                        w - 85, 6, 33, 29, 12, shieldColor, true);
+                        right - 85, 6, 33, 29, 12, shieldColor, true);
             }
-            hits.push_back({w - 110, 4, 62, 34, Protection});
-            tool(w - 26, Menu, false);
+            hits.push_back({right - 110, 4, 62, 34, Protection});
+            tool(right - 26, Menu, false);
         }
         for (float offset : {-6.f, 0.f, 6.f})
-            c.dot(w - 26 + offset, 21, 1.65f, white);
+            c.dot(right - 26 + offset, 21, 1.65f, white);
         if (updateVersion[0])
         {
-            c.dot(w - 16, 11, 7, updateSelected ? 0xff86e4c7 : 0xffffcf90);
-            c.line(w - 16, 14, w - 16, 8, base, 1.5f);
-            c.line(w - 19, 11, w - 16, 8, base, 1.5f);
-            c.line(w - 13, 11, w - 16, 8, base, 1.5f);
+            c.dot(right - 16, 11, 7, updateSelected ? 0xff86e4c7 : 0xffffcf90);
+            c.line(right - 16, 14, right - 16, 8, base, 1.5f);
+            c.line(right - 19, 11, right - 16, 8, base, 1.5f);
+            c.line(right - 13, 11, right - 16, 8, base, 1.5f);
         }
         if (page == 3)
         {
@@ -1527,11 +1567,11 @@ struct Shell
             startPage(c, drawHome);
         else
         {
-            button(24, 66, Back);
-            button(64, 66, Forward);
-            button(104, 66, loading ? Stop : Reload);
+            button(24, navigationY, Back);
+            button(64, navigationY, Forward);
+            button(104, navigationY, loading ? Stop : Reload);
             if (bookButton())
-                button(w - (reader() ? 33 : 74), 66, Alternate);
+                button(w - (reader() ? 33 : 74), navigationY, Alternate);
             if (reader())
             {
                 c.book(26, 114, .77f);
@@ -1547,16 +1587,16 @@ struct Shell
                     c.label(L"Carregando a leitura…", 0, readingTop + 48, w, 42, 18, muted);
             }
             else
-                button(w - 33, 66, Protect);
+                button(w - 33, navigationY, Protect);
         }
-        const float bh = home ? 56.f : 35.f, cy = y + bh / 2;
+        const float bh = home ? 56.f : addressH, cy = y + bh / 2;
         const float arrow = x + width - (home ? 29.f : 21.f);
         if (c.visible(x - 4, y - 4, width + 8, bh + 8))
         {
             const bool focused = focusedField == edit;
             const C glow = reader() || vpn() ? 0xff8ce8cc : privacy() ? 0xffcbb0ff :
                 custom::highlight(custom::current.accent);
-            const float radius = home ? 18.f : 11.f;
+            const float radius = home ? 22.f : 14.f;
             if (home)
             {
                 c.box(x - 3, y - 3, width + 6, bh + 6, radius + 3,
@@ -1588,7 +1628,7 @@ struct Shell
             else
                 c.globe(x + 20, cy, 0xff97b1dc);
             if (home)
-                c.box(arrow - 19, cy - 19, 38, 38, 11, hover == Submit ? white : glow);
+                c.dot(arrow, cy, 18, hover == Submit ? white : glow);
             else if (hover == Submit)
                 c.dot(arrow, cy, 13, white);
             c.arrow(arrow, cy, home ? 1.f : .82f, home || hover == Submit ? 0xff0d1933 : glow);
@@ -1697,7 +1737,7 @@ void Shell::startPage(Canvas &c, bool draw)
                 c.label(stamp, w - 96, 53, 80, 32, 17, white, true);
             }
         }
-        const float gap = compact ? 8.f : 12.f;
+        const float gap = compact ? 12.f : 16.f;
         const float pitch = std::min(138.f, (width + gap) * .25f);
         const float tile = pitch - gap;
         const float top = y + (compact ? 72.f : 80.f);
@@ -1716,7 +1756,7 @@ void Shell::startPage(Canvas &c, bool draw)
                 c.box(left - 2, top - 2, tile + 4, height + 4, 15, 0xff101933, accent);
             else if (focus)
                 c.box(left - 2, top - 2, tile + 4, height + 4, 15, 0xff101933, white);
-            c.box(left, top, tile, height, 13, hot || focus ? 0xff2a4066 : 0xb8131f39,
+            c.box(left, top, tile, height, 16, hot || focus ? 0xff2a4066 : 0xb8131f39,
                   hot || focus ? accent : 0x55799bd6);
             // Keep the icon's curves on the same subpixel grid across translated bands.
             const float iconX = left + (tile - 70) * .5f;
@@ -1724,7 +1764,7 @@ void Shell::startPage(Canvas &c, bool draw)
             c.label(sites[i], iconX + 19, top - 1, 66, height, 13, white, false, false, L"Segoe UI Semibold");
         }
         // Local actions stay independent of the four draggable site shortcuts.
-        const float row = top + height + (compact ? 12.f : 18.f);
+        const float row = top + height + (compact ? 16.f : 21.f);
         const auto quick = [&](float left, float span, int action, const wchar_t *text) {
             hits.push_back({left, row, span, 34, action});
             if (!draw || !c.visible(left - 2, row - 2, span + 4, 38))
@@ -1758,9 +1798,9 @@ void Shell::startPage(Canvas &c, bool draw)
             }
             c.label(text, left + 33, row - 1, span - 36, 34, 13, ink, false, false);
         };
-        quick(mid - 183, 104, Favorites, L"Favoritos");
+        quick(mid - 189, 104, Favorites, L"Favoritos");
         quick(mid - 71, 128, HomeTabs, L"Abas abertas");
-        quick(mid + 65, 118, Customize, L"Personalizar");
+        quick(mid + 71, 118, Customize, L"Personalizar");
     }
     const float notice = std::min(w - 24, 500.f);
     if (draw && c.visible(mid - notice / 2, h - 35, notice, 27))
@@ -2011,6 +2051,18 @@ LRESULT CALLBACK panel_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
     {
         switch (msg)
         {
+        case WM_NCHITTEST:
+            if (win == ui.panel && ui.rail.enabled)
+            {
+                // This child covers the client area. Return non-client points
+                // to its owner, including Tao's DPI-aware top resize band.
+                POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (ui.frameHit(lp) != HTCLIENT ||
+                    (!IsZoomed(ui.root) && ScreenToClient(ui.root, &p) &&
+                     p.y <= GetSystemMetricsForDpi(SM_CYFRAME, GetDpiForWindow(ui.root))))
+                    return HTTRANSPARENT;
+            }
+            break;
         case WM_ERASEBKGND:
             return 1;
         case WM_KILLFOCUS:
@@ -2391,6 +2443,19 @@ LRESULT CALLBACK panel_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
 
 LRESULT CALLBACK root_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) noexcept
 {
+    if (ui.rail.enabled)
+    {
+        if (msg == WM_NCHITTEST)
+        {
+            const auto original = DefSubclassProc(win, msg, wp, lp);
+            if (original >= HTLEFT && original <= HTBOTTOMRIGHT)
+                return original;
+            const auto part = ui.frameHit(lp);
+            return part == HTCLIENT ? original : part;
+        }
+        if (ui.rail.handle(win, ui.panel, ui.scale, ui.w, msg, wp, lp))
+            return 0;
+    }
     if (msg == WM_MENUCHAR && popup::live)
         if (auto menu = popup::live->find(reinterpret_cast<HMENU>(lp)); menu && menu->brush)
             return menu->selectInitial(static_cast<wchar_t>(LOWORD(wp)));
@@ -2659,9 +2724,10 @@ extern "C" int vh_customize() noexcept
     try {return !ui.privacy() && !ui.locked && custom::open(ui.root);}
     catch (...) { return 0; }
 }
-extern "C" int vh_init(HWND root) noexcept
+extern "C" int vh_init(HWND root, int integrated) noexcept
 {
     ui.root = root;
+    ui.rail.enabled = integrated != 0;
     custom::load();
     ui.refreshMotion();
     Gdiplus::GdiplusStartupInput input;
@@ -2816,6 +2882,8 @@ extern "C" int vh_tab(int index, const wchar_t *title, int flags, std::uint64_t 
         auto &tab = ui.tabs[index];
         if (title)
             tab.title = title;
+        if (index == ui.active && ((tab.flags ^ flags) & (2 | 4 | 8 | 256 | 4096)))
+            ui.toolsChanged = true;
         if ((tab.flags ^ flags) & pinnedTab)
         {
             ui.resetTargets();
@@ -2877,7 +2945,12 @@ extern "C" int vh_test_shield() noexcept
         return 0;
     if (ui.hit(ui.x + 20, ui.y + 17) != SiteControls || ui.hit(ui.x + 39, ui.y + 17) != Address)
         return 0;
-    const auto at = MAKELPARAM(ui.px(ui.w - 93), ui.px(21));
+    const auto shield = std::find_if(ui.hits.begin(), ui.hits.end(), [](const Hit &hit) {
+        return hit.action == Protection;
+    });
+    if (shield == ui.hits.end() || shield->x + shield->w > ui.toolEdge())
+        return 0;
+    const auto at = MAKELPARAM(ui.px(shield->x + shield->w / 2), ui.px(21));
     SendMessage(ui.panel, WM_MOUSEMOVE, 0, at);
     SendMessage(ui.panel, WM_LBUTTONDOWN, MK_LBUTTON, at);
     SendMessage(ui.panel, WM_LBUTTONUP, 0, at);
@@ -3086,7 +3159,7 @@ extern "C" void vh_counter(unsigned count) noexcept
         InvalidateRect(ui.sheet, nullptr, FALSE);
     else
     {
-        RECT r{ui.px(ui.w - 112), 0, ui.px(ui.w - 45), ui.px(43)};
+        RECT r{ui.px(ui.toolEdge() - 112), 0, ui.px(ui.toolEdge() - 45), ui.px(43)};
         InvalidateRect(ui.panel, &r, FALSE);
     }
 }
@@ -3193,11 +3266,13 @@ extern "C" int vh_show(int index, int home, int loading, int mode, int readable,
     const bool selected = ui.active != index;
     const bool sameStart = ui.home && home && !ui.page && !ui.locked && !ui.guarded &&
                            !ui.toolsChanged && ui.mode == mode;
-    const bool tabsOnly = sameStart && (selected || ui.orderDirty || ui.stripChanged);
+    const bool sameWeb = selected && !home && !site && url && ui.mode == mode &&
+                         ui.sameWebBar(index, loading != 0, readable != 0);
+    const bool tabsOnly = sameWeb || (sameStart && (selected || ui.orderDirty || ui.stripChanged));
     // Partial selection is only safe with the same geometry and unchanged
     // controls. Pending animations and structural changes need a fresh strip.
     int previousTab = -1;
-    if (selected && sameStart && !ui.groups &&
+    if (selected && (sameStart || sameWeb) && !ui.groups &&
         !ui.orderDirty && !ui.stripChanged && !ui.tabMotion.running && ui.active >= 0 &&
         ui.active < int(ui.tabs.size()) && index >= 0 && index < int(ui.tabs.size()) && !ui.hits.empty())
     {

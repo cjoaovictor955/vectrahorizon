@@ -3,8 +3,8 @@ namespace custom
 {
 struct Style
 {
-    int theme = 0, accent = 0, width = 170, lines = 1, motion = 100, scale = 100, backdrop = 0, dim = 25,
-        radius = 10, close = 0, icons = 1, clock = 0;
+    int theme = 0, accent = 0, width = 154, lines = 1, motion = 100, scale = 100, backdrop = 0, dim = 25,
+        radius = 12, close = 0, icons = 1, clock = 0;
     std::wstring image;
     std::array<int, 4> tiles{0, 1, 2, 3};
 };

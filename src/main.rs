@@ -177,6 +177,9 @@ struct Tab {
     quick_idle: bool,
     sleep: Sleep,
     standby: standby::Standby,
+    confirmation: policy::Confirmation,
+    // Only for a user-opened popup's first navigation, scoped to its opener's document.
+    opener: Option<(u64, u32)>,
     recovery: Option<standby::Recovery>,
     protected: bool,
     audio: bool,
@@ -225,6 +228,8 @@ impl Tab {
             quick_idle: false,
             sleep: Sleep::Awake,
             standby: standby::Standby::default(),
+            confirmation: policy::Confirmation::default(),
+            opener: None,
             recovery: None,
             protected: false,
             audio: false,
@@ -244,9 +249,29 @@ impl Tab {
     fn uses_filters(&self) -> bool {
         self.view.is_some() || self.awaiting_profile || self.reader.is_some() && !self.home()
     }
+    // The first render after load_site already shows a loading indicator.
+    // A later navigation can reset the shield counter or change an exception,
+    // so keep the full refresh for those and for nonstandard views.
+    fn initial_load_visible(&self) -> bool {
+        self.loading
+            && self.visible
+            && !self.private
+            && self.pane.is_none()
+            && !self.game
+            && self.sleep == Sleep::Awake
+            && self.page.navigation_count() == 1
+            && !self.page.has_document()
+            && !self.page.error_page()
+            && !self.page.paused()
+            && self.page.blocked() == 0
+    }
     fn load_finished(&mut self, selected: bool, at: Duration) {
-        self.recovery = (selected && !self.private && self.view.is_some())
-            .then(|| standby::Recovery::new(Instant::now()));
+        if !self.confirmation.waiting() {
+            self.opener = None;
+        }
+        self.recovery =
+            (selected && !self.private && self.view.is_some() && !self.confirmation.waiting())
+                .then(|| standby::Recovery::new(Instant::now()));
         if !selected {
             // A late navigation needs time to settle. Only switching tabs
             // changes which document was visited most recently.
@@ -317,6 +342,9 @@ impl Tab {
         !self.standby.reduced() && self.controller_available(selected)
     }
     fn controller_available(&self, selected: bool) -> bool {
+        !self.confirmation.waiting() && self.controller_quiet(selected)
+    }
+    fn controller_quiet(&self, selected: bool) -> bool {
         self.pane.is_none()
             && !self.game
             && self.mix != audio::Mix::Solo
@@ -331,14 +359,27 @@ impl Tab {
     // LOW is a valid source for the deferred handoff, never a destination.
     // A failed restoration must still prevent the optimization.
     fn can_leave_for_return(&self) -> bool {
+        self.view.is_some() && !self.confirmation.waiting() && self.has_return_document()
+    }
+    // A waiting page is already awake. It can be presented before restoring
+    // the outgoing memory target, but must never participate in early Resume,
+    // alternation tracking or suspension while it waits.
+    fn accepts_handoff(&self) -> bool {
+        let ready = if self.confirmation.waiting() {
+            self.sleep == Sleep::Awake && !self.visible
+        } else {
+            self.sleep.asleep()
+        };
+        ready && !self.standby.reduced() && self.has_return_document()
+    }
+    fn has_return_document(&self) -> bool {
         !self.private
             && !self.awaiting_profile
             && !self.awaiting_rules
             && !matches!(self.standby, standby::Standby::RestoreFailed)
-            && self.view.is_some()
             && self.reader.is_none()
             && !self.loading
-            && self.controller_available(false)
+            && self.controller_quiet(false)
             && self.page.has_document()
     }
     fn load(&mut self, target: &str) -> Result<()> {
@@ -730,8 +771,8 @@ impl Browser {
                 self.alternation = policy::Alternation::default();
             }
             let defer_restore = matches!(from.standby, standby::Standby::Low)
-                && to.sleep.asleep()
-                && to.can_time_return();
+                && to.view.is_some()
+                && to.accepts_handoff();
             self.record_focus(now);
             // Don't block presentation of the next document on an outgoing
             // LOW -> NORMAL call. The existing tab_deadline handoff restores
@@ -866,6 +907,7 @@ impl Browser {
         }
         self.end_solo_if_owner(index)?;
         self.handoff_workers(index)?;
+        self.finish_confirmation(index);
         if self.tabs[index].pane.is_some() {
             self.end_split();
         }
@@ -926,6 +968,8 @@ impl Browser {
         let level = tab.page.private_level();
         let visual = tab.page.visual.get();
         tab.page = Rc::default();
+        tab.confirmation = policy::Confirmation::default();
+        tab.opener = None;
         tab.page.visual.set(visual);
         tab.page.set_private_level(level);
         tab.bounds = None;
@@ -1019,7 +1063,11 @@ impl Browser {
         let url = address::resolve(text)
             .map_err(|_| "Endereço inválido. Use HTTP, HTTPS ou uma pesquisa.")?;
         google::check(&url)?;
-        self.open_destination(url)
+        self.open_destination(url)?;
+        // A new address typed by the user supersedes a previous sign-in.
+        self.finish_confirmation(self.active);
+        self.tabs[self.active].confirmation.foreground();
+        Ok(())
     }
     fn navigate_site(&mut self, url: url::Url) -> Result<()> {
         google::check(&url)?;
@@ -1109,14 +1157,9 @@ impl Browser {
             } else {
                 None
             };
-            let shared = if private {
-                None
-            } else {
-                self.tabs
-                    .iter()
-                    .filter(|t| !t.private)
-                    .find_map(|t| t.view.as_ref())
-            };
+            // Share the environment and route from the same live regular tab.
+            // The lookup above already excludes isolated private controllers.
+            let shared = group.and_then(|tab| tab.view.as_ref());
             // WebView2 selects the compositor once for the shared environment.
             // Keep isolated sessions and the runtime fallback on their defaults.
             let graphics;
@@ -1575,6 +1618,8 @@ impl Browser {
             tab.audio = false;
             tab.probe = None;
             tab.sleep = Sleep::Awake;
+            tab.confirmation.finish();
+            tab.opener = None;
             tab.reset_standby();
             tab.interrupted = !tab.home();
             if tab.interrupted {
@@ -1586,6 +1631,47 @@ impl Browser {
             self.route_audio(None)?;
         }
         self.render(false, false)
+    }
+
+    fn begin_confirmation(&mut self, index: usize) {
+        let now = self.start.elapsed();
+        let tab = &mut self.tabs[index];
+        let selected = index == self.active
+            && tab.reader.is_none()
+            && self.panel == Panel::Page
+            && self.minimized.is_none()
+            && !self.shell.locked();
+        if !tab.confirmation.begin(now, selected) {
+            return;
+        }
+        // A user-initiated popup can redirect to the provider. Protect the
+        // waiting document too, but never wake an already suspended opener.
+        if let Some((id, navigation)) = tab.opener.take()
+            && let Some(parent) = self.tabs.iter_mut().find(|t| t.id == id)
+            && !parent.private
+            && parent.view.is_some()
+            && !parent.interrupted
+            && parent.page.navigation_count() == navigation
+            && parent.sleep == Sleep::Awake
+            && parent.confirmation.begin(now, true)
+        {
+            parent.reset_standby();
+            self.tabs[index].opener = Some((id, navigation));
+        }
+    }
+
+    fn finish_confirmation(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        let interval = tab.confirmation;
+        tab.confirmation.finish();
+        if let Some((id, navigation)) = tab.opener.take()
+            && interval.waiting()
+            && let Some(parent) = self.tabs.iter_mut().find(|t| t.id == id)
+            && parent.page.navigation_count() == navigation
+            && parent.confirmation == interval
+        {
+            parent.confirmation.finish();
+        }
     }
 
     fn message(&mut self, msg: Msg) -> Result<()> {
@@ -1758,6 +1844,18 @@ impl Browser {
         if t.view.is_none() || t.interrupted {
             return Ok(());
         }
+        if matches!(msg, Msg::Location(..) | Msg::Loading(_)) {
+            let event = t.page.authorization.take();
+            if t.page.error_page() && !t.page.navigation.busy() {
+                self.finish_confirmation(index);
+            } else if let Some(event) = event {
+                match event {
+                    policy::Authorization::Request => self.begin_confirmation(index),
+                    policy::Authorization::Return => self.finish_confirmation(index),
+                }
+            }
+        }
+        let t = &mut self.tabs[index];
         let sleeping = t.sleep.asleep();
         let strip_changed = matches!(msg, Msg::Title(..) | Msg::Audio(..) | Msg::Loading(..));
         let active_load = selected && matches!(msg, Msg::Loading(..));
@@ -1791,6 +1889,11 @@ impl Browser {
                     return Ok(());
                 };
                 self.alternation.forget(t.id);
+                let already_shown = on
+                    && selected
+                    && self.panel == Panel::Page
+                    && self.site.is_none()
+                    && t.initial_load_visible();
                 if t.reader.is_none() {
                     t.loading = on;
                 }
@@ -1799,6 +1902,9 @@ impl Browser {
                         t.meter(false)?;
                     }
                     t.wake()?;
+                    if already_shown {
+                        return Ok(());
+                    }
                 } else {
                     t.load_finished(selected, self.start.elapsed());
                     restore_volume = t.volume != 100;
@@ -1842,7 +1948,10 @@ impl Browser {
                 }
             }
             Msg::Open(_, url) if selected && !self.shell.locked() && self.panel == Panel::Page => {
-                return self.open_link(url::Url::parse(&url)?, false);
+                let opener = (!t.private).then(|| (id, t.page.navigation_count()));
+                self.open_link(url::Url::parse(&url)?, false)?;
+                self.tabs[self.active].opener = opener;
+                return Ok(());
             }
             Msg::Blocked(_) if selected => {
                 self.shell.counter(t.page.blocked());
@@ -2099,6 +2208,16 @@ impl Browser {
                 continue;
             }
             controllers += 1;
+            if tab.confirmation.waiting() {
+                if let Some(end) = tab.confirmation.deadline(elapsed) {
+                    next = next.min(end);
+                } else {
+                    tab.opener = None;
+                }
+            }
+            if index == self.active && self.focused_since.is_some() && tab.visible {
+                tab.confirmation.foreground();
+            }
             if tab.reader.is_some() {
                 tab.suspend_covered_site();
                 continue;
@@ -2160,7 +2279,7 @@ impl Browser {
         {
             for dt in [15, 60, 300, 900] {
                 if start + dt > now {
-                    next = Duration::from_secs(start + dt);
+                    next = next.min(Duration::from_secs(start + dt));
                     break;
                 }
             }
@@ -2245,7 +2364,14 @@ fn run() -> Result<()> {
         return shields::prepare(&base.join("Filters/v1"));
     }
     let events = EventLoopBuilder::<Msg>::with_user_event().build();
+    // Site applications retain the system frame even if expanded into a browser.
+    #[cfg(not(feature = "dev-mcp"))]
+    let integrated = site.is_none();
+    #[cfg(feature = "dev-mcp")]
+    let integrated = true;
     let window = WindowBuilder::new()
+        .with_decorations(!integrated)
+        .with_undecorated_shadow(integrated)
         .with_title({
             #[cfg(feature = "dev-mcp")]
             if ai {
@@ -2459,5 +2585,64 @@ fn main() {
         }
         #[cfg(not(feature = "dev-mcp"))]
         native::error(&format!("Não foi possível abrir o VectraHorizon.\n{err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_loading_indicator_is_reused_only_before_the_first_commit() {
+        let mut tab = Tab::new(1, 0, false);
+        tab.url = "https://id.example/start".into();
+        tab.loading = true;
+        assert!(tab.page.start(tab.url.clone(), false));
+        assert!(!tab.initial_load_visible());
+        tab.visible = true;
+        assert!(tab.initial_load_visible());
+        tab.page.toggle();
+        assert!(!tab.initial_load_visible());
+        tab.page.toggle();
+        tab.private = true;
+        assert!(!tab.initial_load_visible());
+        tab.private = false;
+        tab.loading = false;
+        assert!(!tab.initial_load_visible());
+        tab.loading = true;
+        tab.page.commit(&tab.url);
+        assert!(!tab.initial_load_visible());
+        assert!(tab.page.start(tab.url.clone(), false));
+        assert!(!tab.initial_load_visible());
+    }
+
+    #[test]
+    fn live_confirmation_accepts_handoff_without_becoming_idle() {
+        let mut tab = Tab::new(1, 0, false);
+        tab.page.commit("https://id.example/wait");
+        assert!(!tab.accepts_handoff());
+        tab.sleep = Sleep::Sleeping;
+        assert!(tab.accepts_handoff());
+        assert!(tab.confirmation.begin(Duration::ZERO, true));
+        assert!(!tab.accepts_handoff());
+        tab.sleep = Sleep::Awake;
+        assert!(tab.accepts_handoff());
+        assert!(!tab.controller_available(false));
+        tab.downloading = true;
+        assert!(!tab.accepts_handoff());
+        tab.downloading = false;
+        tab.private = true;
+        assert!(!tab.accepts_handoff());
+        tab.private = false;
+        tab.standby = standby::Standby::RestoreFailed;
+        assert!(!tab.accepts_handoff());
+        tab.standby = standby::Standby::Normal;
+        assert!(
+            tab.confirmation
+                .deadline(Duration::from_secs(120))
+                .is_none()
+        );
+        assert!(!tab.accepts_handoff());
+        assert!(tab.controller_available(false));
     }
 }

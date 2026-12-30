@@ -30,7 +30,7 @@ unsafe extern "C" {
         status: *const u16,
         details: *const u16,
     ) -> i32;
-    fn vh_init(hwnd: isize) -> i32;
+    fn vh_init(hwnd: isize, integrated: i32) -> i32;
     fn vh_customize() -> i32;
     #[cfg(feature = "dev-mcp")]
     fn vh_test_style() -> i32;
@@ -365,7 +365,7 @@ impl Shell {
             strip: Cell::default(),
         };
         // SAFETY: parent outlives the shell in Browser and remains on this thread.
-        if unsafe { vh_init(window.hwnd()) } == 0 {
+        if unsafe { vh_init(window.hwnd(), i32::from(!window.is_decorated())) } == 0 {
             return Err("Falha ao iniciar a interface do Windows");
         }
         Ok(owner)

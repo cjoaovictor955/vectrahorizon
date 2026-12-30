@@ -13,7 +13,7 @@ function fixture({ style, frame = false, protocol = "https:", contentType = "tex
   }
   const window = {};
   window.top = frame ? {} : window;
-  const document = { contentType, adoptedStyleSheets: [] };
+  const document = { contentType, adoptedStyleSheets: [], getElementById: () => null };
   const reads = { styles: 0, queries: 0 };
   const context = vm.createContext({
     window, document, location: { protocol }, CSSStyleSheet,
@@ -184,6 +184,82 @@ test("Trocar o manual pelo automático retira o ajuste leve de páginas não rec
   assert.equal(document.adoptedStyleSheets.length, 0);
   toggle(true);
   assert.equal(document.adoptedStyleSheets.length, 1);
+  toggle(false);
+  assert.equal(document.adoptedStyleSheets.length, 0);
+});
+
+function shell() {
+  const f = fixture();
+  const nodes = new Map();
+  f.document.getElementById = id => nodes.get(id) ?? null;
+  function add(id, parent = null, localName = "div") {
+    const node = {
+      id, parent, localName,
+      get textContent() { assert.fail("Não deve ler o conteúdo"); },
+      contains(child) {
+        for (; child; child = child.parent) if (child === this) return true;
+        return false;
+      },
+      matches(selector) { return selector === ".toolbar" && id === "messagetoolbar"; },
+    };
+    nodes.set(id, node);
+    return node;
+  }
+  f.document.body = add("body");
+  f.document.body.computedStyle = { backgroundColor: "rgb(204, 215, 225)" };
+  return { ...f, add, nodes };
+}
+
+test("Webmail reconhece a estrutura sem ler mensagens ou alterar tamanhos", () => {
+  for (const variant of [true, false]) {
+    const { document, toggle, reads, add, nodes } = shell();
+    const screen = add("mainscreen", document.body);
+    add("messagetoolbar", screen);
+    add("mailboxlist", add("mailboxcontainer", screen), "ul");
+    const list = add("messagelistcontainer", screen);
+    add("messagelist", document.body, "table");
+    toggle(true, true);
+    assert.equal(document.adoptedStyleSheets.length, 0);
+    add("messagelist", list, "table");
+    add("composebody", screen);
+    toggle(true, variant);
+    assert.equal(document.adoptedStyleSheets.length, 0);
+    nodes.delete("composebody");
+    assert.deepEqual(reads, { styles: 0, queries: 0 });
+    document.body.computedStyle.backgroundColor = "rgb(16, 18, 26)";
+    toggle(true, variant);
+    assert.equal(document.adoptedStyleSheets.length, 0);
+    document.body.computedStyle.backgroundColor = "rgb(204, 215, 225)";
+    const original = {};
+    document.adoptedStyleSheets.push(original);
+    toggle(true, variant);
+    const sheet = document.adoptedStyleSheets[1];
+    assert.match(sheet.css, /--vh-panel/);
+    assert.match(sheet.css, /\.unread/);
+    assert.match(sheet.css, /\.selected/);
+    assert.match(sheet.css, /:focus-visible/);
+    assert.match(sheet.css, /forced-colors: none/);
+    assert.doesNotMatch(sheet.css, /(?:padding|margin|height|width|display|position|background|background-image|font-size|line-height)\s*:|iframe|messagebody|contenteditable|url\(/);
+    assert.deepEqual(reads, { styles: 2, queries: 0 });
+    toggle(true, variant);
+    assert.equal(document.adoptedStyleSheets[1], sheet);
+    toggle(false);
+    assert.deepEqual(Array.from(document.adoptedStyleSheets), [original]);
+  }
+});
+
+test("Portal exige navegação, topo, conteúdo e rodapé distintos", () => {
+  const { document, toggle, add, reads } = shell();
+  for (const id of ["topo", "menu", "conteudo"]) add(id, document.body);
+  toggle(true, true);
+  assert.equal(document.adoptedStyleSheets.length, 0);
+  add("rodape", document.body);
+  toggle(true, true);
+  const { css } = document.adoptedStyleSheets[0];
+  assert.match(css, /#conteudo/);
+  assert.match(css, /:focus-visible/);
+  assert.doesNotMatch(css, /url\(|@import|line-height:|padding:|margin:|display:/);
+  assert.deepEqual(reads, { styles: 0, queries: 0 });
   toggle(false);
   assert.equal(document.adoptedStyleSheets.length, 0);
 });

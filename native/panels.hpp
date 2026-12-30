@@ -4,14 +4,18 @@ namespace panel_design
 {
 constexpr art::C panel = 0xff10182b, card = 0xff18243c, edge = 0xff324663;
 constexpr art::C ice = 0xffabd4ff, lilac = 0xffd2c1ff, mint = 0xff8ce7cc;
+constexpr float sheetRadius = 15;
 
 // Negative actions belong to the flyout only, never to the Rust command table.
 constexpr int newer = -1, older = -2;
 
-// A light outline separated by a dark gap stays visible on a selected option.
-void focusRing(Canvas &c, float x, float y, float w, float h, float radius)
+// Inset only the paint. Keep the full target and the keyboard outline concentric.
+void option(Canvas &c, float x, float y, float w, float h, bool focus, art::C fill, art::C border)
 {
-    c.box(x - 2, y - 2, w + 4, h + 4, radius + 2, art::bar, art::white);
+    constexpr float radius = 10;
+    if (focus)
+        c.box(x - 1, y - 1, w + 2, h + 2, radius + 2, art::bar, art::white);
+    c.box(x + 1, y + 1, w - 2, h - 2, radius, fill, border);
 }
 
 // Render the final suffix separately. A long name must never hide it or
@@ -117,7 +121,8 @@ bool Shell::placeSheet()
     if (previousWidth != sheetWidth || previousHeight != sheetHeight || sheetScale != scale)
     {
         sheetScale = scale;
-        if (auto region = CreateRoundRectRgn(0, 0, px(sheetWidth) + 1, px(sheetHeight) + 1, px(22), px(22)))
+        const int diameter = px(2 * panel_design::sheetRadius);
+        if (auto region = CreateRoundRectRgn(0, 0, px(sheetWidth) + 1, px(sheetHeight) + 1, diameter, diameter))
             // A smaller region exposes siblings before SetWindowPos sees the old bounds.
             if (!SetWindowRgn(sheet, region, TRUE))
                 DeleteObject(region);
@@ -151,7 +156,7 @@ void Shell::drawSheet(Canvas &c)
             }
     }
     sheetHits.clear();
-    c.box(.5f, .5f, sheetWidth - 1, sheetHeight - 1, 11, panel_design::panel, 0xff52698b);
+    c.box(.5f, .5f, sheetWidth - 1, sheetHeight - 1, panel_design::sheetRadius, panel_design::panel, 0xff52698b);
     panels(c);
     // A state change may remove a control, e.g. the last scroll button.
     if (keyFocus && std::none_of(sheetHits.begin(), sheetHits.end(),
@@ -257,9 +262,7 @@ void Shell::chip(Canvas &c, float bx, float by, float bw, const wchar_t *text, i
     const auto highlight = privateOption || action == Private ? panel_design::lilac : panel_design::ice;
     const auto fill = accent && !toggle ? (hot ? 0xffe0ecff : highlight) : hot ? 0xff32496a : 0xff1d2b45;
     const auto ink = accent && !toggle ? 0xff0d1932 : art::white;
-    if (focus)
-        panel_design::focusRing(c, bx, by, bw, 32, 8);
-    c.box(bx, by, bw, 32, 8, fill, accent && !toggle ? 0 : (hot ? 0xff94b6f0 : 0xff415777));
+    panel_design::option(c, bx, by, bw, 32, focus, fill, accent && !toggle ? 0 : (hot ? 0xff94b6f0 : 0xff415777));
     if (toggle)
     {
         const float track = bx + bw - 42;
@@ -334,9 +337,7 @@ void Shell::dnsPanel(Canvas &c)
         const bool focus = keyFocus == action && GetFocus() == sheet;
         const C color = selected ? mint : 0xff93accc;
         const C fill = hot ? 0xff273c60 : selected ? 0xff14303a : panel_design::card;
-        if (focus)
-            panel_design::focusRing(c, left, y0, area, row, 9);
-        c.box(left, y0, area, row, 9, fill, selected ? 0xff52ad99 : panel_design::edge);
+        panel_design::option(c, left, y0, area, row, focus, fill, selected ? 0xff52ad99 : panel_design::edge);
         c.dot(left + 24, center, 8.f, color);
         c.dot(left + 24, center, 6.3f, fill);
         if (selected)
@@ -408,7 +409,7 @@ void Shell::panels(Canvas &c)
             c.label(L"VectraFlux", left, modeTop, 99, 32, 14, white, true, false);
         else
         {
-            c.box(left, 52, area, dense ? 94.f : 102.f, 12, panel_design::card, panel_design::edge);
+            c.box(left, 52, area, dense ? 94.f : 102.f, 14, panel_design::card, panel_design::edge);
             c.gauge(x0 + 10, modeTop - 16, mode);
             c.label(L"VectraFlux 3.0", x0 + 29, modeTop - 30, inner - 150, 28, 16, white, true, false);
             c.label(L"Nesta sessão", right - 128, modeTop - 29, 115, 26, 13, 0xffc1d4fa, false, false,
@@ -417,7 +418,7 @@ void Shell::panels(Canvas &c)
                     : mode == 1 ? L"Prioriza as abas que você usa com mais frequência."
                                 : L"Mantém mais páginas prontas para retomar a navegação.",
                     x0, modeTop + 35, inner, 22, 13, 0xffc8d6f1, false, false);
-            c.box(left, privateTop, area, dense ? 94.f : 110.f, 12, 0xff221f39, 0xff4d446a);
+            c.box(left, privateTop, area, dense ? 94.f : 110.f, 14, 0xff221f39, 0xff4d446a);
             c.lock(x0 + 10, levelTop - 21, .82f, panel_design::lilac);
             c.label(privacy() ? L"Esta aba privada" : L"Novas abas privadas", x0 + 29, levelTop - 35,
                     inner - 143, 28, 16, white, true, false);

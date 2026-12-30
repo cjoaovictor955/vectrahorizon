@@ -1,4 +1,7 @@
-use super::{CosmeticPlan, Decision, PageOrigin, Policy, PrivateLevel, Service, service::Shared};
+use super::{
+    CosmeticPlan, Decision, PageOrigin, Policy, PrivateLevel, Request, Service, network_prefix,
+    parse_url, service::Shared,
+};
 use crate::{Msg, address, native::post};
 use std::{
     cell::{Cell, RefCell},
@@ -24,6 +27,7 @@ pub struct Page {
     pub(crate) visual: Cell<crate::site_visual::Modes>,
     pub(crate) icon: crate::favicon::Icon,
     pub(crate) navigation: crate::web::Navigation,
+    pub(crate) authorization: Cell<Option<crate::policy::Authorization>>,
     initial_get: Cell<bool>,
     requested_wasm: Cell<bool>,
     navigations: Cell<u32>,
@@ -130,18 +134,30 @@ impl Page {
         self.exception.replace(next);
     }
     pub fn start(&self, url: String, private: bool) -> bool {
-        if !address::web_url(&url).is_ok_and(|target| crate::security::allows_page(&target))
+        #[cfg(feature = "dev-mcp")]
+        if !crate::mcp::ai_allows(&url) {
+            return false;
+        }
+        let Ok(target) = address::web_url(&url) else {
+            return false;
+        };
+        if !crate::security::allows_page(&target)
             || (private && !url.starts_with("https://"))
             || crate::google::blocked_request(&url)
         {
             return false;
+        }
+        // An intermediate redirect may never be reported by SourceChanged.
+        // Observe only accepted top-level navigations, never resource requests.
+        if let Some(event) = crate::policy::Authorization::detect(&target) {
+            self.authorization.set(Some(event));
         }
         if self.paused()
             && !self
                 .exception
                 .borrow()
                 .as_ref()
-                .is_some_and(|o| Url::parse(&url).is_ok_and(|u| u.origin() == *o))
+                .is_some_and(|o| target.origin() == *o)
         {
             self.exception.replace(None);
         }
@@ -229,6 +245,28 @@ fn kind(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT, main: bool) -> &'static str {
     }
 }
 
+// A top-level request supplies its own source. Resolve the host once, keeping
+// the full URL for matching. A rewrite must still use the original source.
+fn document_request(target: &str, source: &str, method: &str) -> Option<Request> {
+    if target == source {
+        let prefix = network_prefix(target);
+        if prefix.len() < target.len()
+            && let Some(parsed) = parse_url(prefix)
+            && parsed.url == prefix
+        {
+            return Some(Request::preparsed(
+                target,
+                parsed.hostname(),
+                parsed.hostname(),
+                "document",
+                false,
+                method,
+            ));
+        }
+    }
+    Request::new(target, source, "document", method).ok()
+}
+
 fn check(
     args: &ICoreWebView2WebResourceRequestedEventArgs,
     page: &Page,
@@ -311,7 +349,9 @@ fn check(
             let kind = kind(ctx, main);
             shared.borrow().as_ref().map_or(Decision::Block, |rules| {
                 if main {
-                    rules.decide(&url, &url, kind, &method, policy)
+                    rules.filter(&url, kind, &method, policy, |target| {
+                        document_request(target, &url, &method)
+                    })
                 } else if worker && !private {
                     rules.decide(
                         &url,
@@ -590,6 +630,56 @@ fn apply_styles(core: &ICoreWebView2, url: &str, css: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_filters_preserve_the_full_target_and_the_original_source() {
+        let rules = super::super::Rules::compile(vec![
+            "||site.test^$removeparam=click\n||site.test/ads^$document".into(),
+        ]);
+        for url in [
+            "https://site.test/ads?x=y",
+            "https://site.test/start?click=1&state=ok",
+            "http://127.0.0.1:8123/inicio",
+            "https://[::1]:8443/ação?q=https://other.example/",
+            "https://BÜCHER.example/ação",
+            "https://site.test/",
+            "https://site.test?next=/ads",
+            "https://site.test/a\u{000c}",
+            "invalid",
+        ] {
+            for method in ["GET", "POST"] {
+                for policy in [Policy::Normal, Policy::Strict] {
+                    assert_eq!(
+                        rules.filter(url, "document", method, policy, |target| {
+                            document_request(target, url, method)
+                        }),
+                        rules.decide(url, url, "document", method, policy),
+                        "{url} {method} {policy:?}"
+                    );
+                }
+            }
+        }
+        let source = "https://first.test/start";
+        let target = "https://other.example/end";
+        let request = document_request(target, source, "GET").unwrap();
+        assert!(request.is_third_party);
+    }
+
+    #[test]
+    fn accepted_redirect_preserves_the_authorization_until_consumed() {
+        use crate::policy::Authorization;
+        let page = Page::default();
+        let login = "https://id.test/auth?client_id=a&response_type=code&state=s&redirect_uri=https%3A%2F%2Fapp.test%2F";
+        assert!(page.start("https://app.test/start".into(), true));
+        assert!(page.start(login.into(), true));
+        assert!(page.start("https://id.test/wait".into(), true));
+        assert!(!page.start("http://app.test/?code=x&state=s".into(), true));
+        assert_eq!(page.navigation_count(), 3);
+        assert_eq!(page.authorization.take(), Some(Authorization::Request));
+        assert!(page.start("https://app.test/?code=x&state=s".into(), true));
+        assert_eq!(page.authorization.take(), Some(Authorization::Return));
+    }
+
     #[test]
     fn wasm_fetch_marks_only_the_document_that_needs_its_instance() {
         let page = Page::default();

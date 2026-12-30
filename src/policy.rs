@@ -2,6 +2,97 @@
 //! tab switches and short sleep deadlines. No site identifiers.
 use std::{cell::Cell, time::Duration};
 
+// A scheduling hint only. Never retain a URL, state, code or client identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authorization {
+    Request,
+    Return,
+}
+
+impl Authorization {
+    pub fn detect(url: &url::Url) -> Option<Self> {
+        fn secure(url: &url::Url) -> bool {
+            url.scheme() == "https"
+                || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+        }
+        let query = url.query()?;
+        if query.len() > 16_384 || !query.contains("state") || !secure(url) {
+            return None;
+        }
+        let (mut client, mut code, mut redirect, mut state, mut result) =
+            (false, false, false, false, false);
+        for (key, value) in url.query_pairs() {
+            if value.is_empty() {
+                continue;
+            }
+            match key.as_ref() {
+                "client_id" => client = true,
+                "response_type" => code = value == "code",
+                "redirect_uri" => {
+                    redirect = crate::address::web_url(&value).is_ok_and(|uri| secure(&uri));
+                }
+                "state" => state = true,
+                "code" | "error" => result = true,
+                _ => {}
+            }
+        }
+        if state && result {
+            Some(Self::Return)
+        } else if state && client && code && redirect {
+            Some(Self::Request)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Confirmation {
+    #[default]
+    Ready,
+    Waiting(Duration),
+    Spent,
+}
+
+impl Confirmation {
+    pub fn begin(&mut self, now: Duration, selected: bool) -> bool {
+        if selected && matches!(self, Self::Ready) {
+            *self = Self::Waiting(now + Duration::from_secs(120));
+            return true;
+        }
+        false
+    }
+
+    pub fn foreground(&mut self) {
+        if matches!(self, Self::Spent) {
+            *self = Self::Ready;
+        }
+    }
+
+    pub fn waiting(&self) -> bool {
+        matches!(self, Self::Waiting(_))
+    }
+
+    pub fn finish(&mut self) {
+        if self.waiting() {
+            *self = Self::Spent;
+        }
+    }
+
+    // Only a foreground visit can rearm a spent interval. Redirects and
+    // repeated requests must never slide the deadline in the background.
+    pub fn deadline(&mut self, now: Duration) -> Option<Duration> {
+        if let Self::Waiting(end) = *self {
+            if now < end {
+                return Some(end);
+            }
+            self.finish();
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum WindowState {
     Active,
@@ -442,6 +533,66 @@ impl Mode {
 mod tests {
     use super::*;
     const NORMAL: WindowState = WindowState::Active;
+
+    #[test]
+    fn confirmation_requires_an_authorization_request_and_preserves_redirects() {
+        let page = crate::shields::Page::default();
+        let request = "https://id.example/authorize?client_id=app&response_type=code&state=x&redirect_uri=https%3A%2F%2Fapp.example%2Fcallback";
+        assert!(page.start(request.into(), false));
+        assert!(page.start("https://id.example/challenge".into(), false));
+        assert_eq!(page.authorization.take(), Some(Authorization::Request));
+        assert!(page.start(request.into(), false));
+        assert!(page.start("https://app.example/callback?code=x&state=y".into(), false));
+        assert_eq!(page.authorization.take(), Some(Authorization::Return));
+        assert!(page.start(
+            "https://app.example/callback?error=denied&state=x".into(),
+            false
+        ));
+        assert_eq!(page.authorization.take(), Some(Authorization::Return));
+        for other in [
+            "https://id.example/login".to_string(),
+            request.replace("client_id=app", "client_id="),
+            request.replace("response_type=code", "response_type=other"),
+            request.replace("state=x", "other=x"),
+            request.replace("https%3A", "http%3A"),
+            request.replace("https://", "http://"),
+            request.replace('?', "#"),
+        ] {
+            assert_eq!(
+                Authorization::detect(&crate::address::web_url(&other).unwrap()),
+                None
+            );
+        }
+        let local = request
+            .replace("https://id.example", "http://127.0.0.1:3000")
+            .replace("https%3A%2F%2Fapp.example", "http%3A%2F%2F127.0.0.1:3000");
+        assert_eq!(
+            Authorization::detect(&crate::address::web_url(&local).unwrap()),
+            Some(Authorization::Request)
+        );
+        assert!(!page.start(local, true));
+        assert!(page.authorization.take().is_none());
+    }
+
+    #[test]
+    fn confirmation_expires_even_with_repeated_requests_in_background() {
+        let mut wait = Confirmation::default();
+        let at = Duration::from_secs(19);
+        assert!(!wait.begin(at, false));
+        assert!(wait.begin(at, true));
+        let end = at + Duration::from_secs(120);
+        assert!(!wait.begin(end - Duration::from_secs(1), true));
+        assert_eq!(wait.deadline(at), Some(end));
+        assert_eq!(wait.deadline(end), None);
+        assert!(!wait.waiting());
+        assert!(!wait.begin(end, false));
+        wait.foreground();
+        assert!(wait.begin(end, true));
+        wait.finish();
+        assert_eq!(wait.deadline(end), None);
+        assert!(!wait.begin(end, true));
+    }
+
     #[test]
     fn last_hidden_needs_all_peers_confirmed_and_no_focus() {
         let mut burst = Burst::default();

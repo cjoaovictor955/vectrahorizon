@@ -579,7 +579,7 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
     if (!row.action)
     {
         const float inset = row.bookmark ? 52.f : 17.f;
-        c.box(x, y, w, height, 0, 0xff16243d);
+        c.box(x + 5, y + 4, w - 10, height - 8, 12, 0xff16243d);
         if (row.bookmark)
         {
             c.box(x + 13, mid - 15, 30, 30, 10, 0xff213452);
@@ -588,13 +588,12 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
         c.label(row.title.c_str(), x + inset, y + (row.hint.empty() ? 16.f : 6.f), w - inset - 14, 26, 15,
                 ice, false, false, L"Segoe UI Semibold");
         c.label(row.hint.c_str(), x + inset, y + 29, w - inset - 14, 20, 12.5f, subtle, false, false);
-        c.line(x + 14, y + height - 1, x + w - 14, y + height - 1, rule, 1);
         return;
     }
     if (row.action == UpdateOnExit)
     {
         const auto accent = row.checked ? mint : 0xffffcf90;
-        c.box(x + 6, y + 5, w - 12, height - 10, 11, selected ? 0xff253e61 : 0xff192a45,
+        c.box(x + 6, y + 5, w - 12, height - 10, 13, selected ? 0xff253e61 : 0xff192a45,
               selected ? 0xffa9d4ff : 0xff314666);
         c.dot(x + 33, mid, 16, 0xff101d34);
         icon(c, row.action, x + 33, mid);
@@ -606,11 +605,11 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
         return;
     }
     if (selected || row.checked)
-        c.box(x + 5, y + 2, w - 10, height - 4, 8, selected ? 0xff273f64 : 0xff182e43,
+        c.box(x + 5, y + 3, w - 10, height - 6, 10, selected ? 0xff273f64 : 0xff182e43,
               selected ? ice : 0xff27465b);
     if (row.tab())
     {
-        c.box(x + 12, mid - 11, 30, 22, 7, row.checked ? mint : 0xff21314d);
+        c.box(x + 12, mid - 11, 30, 22, 8, row.checked ? mint : 0xff21314d);
         c.label(std::to_wstring(row.action - SelectTab + 1).c_str(), x + 12, mid - 12, 30, 23, 12,
                 row.checked ? surface : ice, false, true, L"Segoe UI Semibold");
     }
@@ -653,7 +652,7 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
         const float width = row.action == ListTabs ? 90.f : key;
         const float left = x + w - width - 15;
         const float center = row.detail ? y + 15 : mid;
-        c.box(left, center - 11, width, 22, 6, selected ? 0xff1a2e4d : 0xff192842,
+        c.box(left, center - 10, width, 20, 8, selected ? 0xff1a2e4d : 0xff192842,
               selected ? 0xff7893c7 : 0xff32496a);
         c.label(row.action == ListTabs ? L"Ctrl+Shift+A" : row.hint.c_str(),
                 left, center - 12, width, 23, 12, 0xffd2e2ff);
@@ -662,7 +661,7 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
     {
         const art::C ink = ui.mode == 0 ? mint : ui.mode == 1 ? art::blue : 0xffffcb93;
         constexpr float badge = 96.f;
-        c.box(x + w - badge - 31, mid - 10, badge, 20, 7, 0xff1f3550);
+        c.box(x + w - badge - 31, mid - 10, badge, 20, 8, 0xff1f3550);
         c.label(row.hint.c_str(), x + w - badge - 31, mid - 11, badge, 21, 12, ink, false, true,
                 L"Segoe UI Semibold");
     }
@@ -931,7 +930,7 @@ int trackPopup(int kind, popup::Rows rows)
     popup::Popup list(std::move(rows), kind);
     if (!list.populate())
         return -1;
-    float right = ui.w - 10;
+    float right = std::max(list.width + 10, ui.toolEdge() - 8);
     if (kind >= TabMenu && kind < GroupMenu + int(ui.tabs.size()))
     {
         const int index = kind - (kind >= GroupMenu ? GroupMenu : TabMenu);
@@ -944,12 +943,12 @@ int trackPopup(int kind, popup::Rows rows)
     }
     if (kind == ListTabs)
         right = std::max(list.width + 10, ui.dnsLeft() - 11);
-    else if (kind == PowerMode && ui.w >= 865)
-        right = ui.w - 190;
+    else if (kind == PowerMode && ui.toolEdge() >= 865)
+        right = ui.toolEdge() - 190;
     const bool sitePanel = kind == SiteControls && !ui.home && !ui.appBar();
     if (sitePanel)
         right = std::min(right, ui.x + list.width);
-    POINT point{ui.px(right), ui.px(sitePanel ? ui.y + 39 : 43.f)};
+    POINT point{ui.px(right), ui.px(sitePanel ? ui.y + addressH + 4 : 43.f)};
     if (!ClientToScreen(ui.panel, &point))
         return -1;
     popup::live = &list;

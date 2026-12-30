@@ -486,6 +486,24 @@ bool selectionDamage() noexcept
         sample.root = ui.root;
         sample.panel = ui.panel;
         sample.tabs.resize(50);
+        sample.home = false;
+        sample.hits.push_back({50, 4, 100, 35, SelectTab});
+        sample.tabs[1].flags = 1; // Sleeping alone does not change the toolbar.
+        if (!sample.sameWebBar(1, false, false) || sample.sameWebBar(1, true, false) ||
+            sample.sameWebBar(1, false, true) || sample.sameWebBar(-1, false, false))
+            return false;
+        for (int flag : {2, 4, 8, 256, 4096})
+        {
+            sample.tabs[1].flags = flag;
+            if (sample.sameWebBar(1, false, false))
+                return false;
+        }
+        sample.tabs[1].flags = 0;
+        sample.toolsChanged = true;
+        if (sample.sameWebBar(1, false, false))
+            return false;
+        sample.toolsChanged = false;
+        sample.home = true;
         sample.testMotion = sample.tabMotion.enabled = true;
         const auto select = [&](float width, float scale, int target) {
             sample.w = width;
@@ -966,7 +984,7 @@ extern "C" int vh_jpeg(IStream *page, unsigned char *out, int capacity, int *wid
                 c.label(address[0]    ? address.data()
                         : ui.reader() ? L"Digite ou cole o endereço do artigo"
                                       : L"Pesquisar no Google ou digitar endereço",
-                        ui.x + (ui.home ? 49.f : 40.f), ui.y, ui.editWidth(), ui.home ? 56.f : 35.f, 16,
+                        ui.x + (ui.home ? 49.f : 40.f), ui.y, ui.editWidth(), ui.home ? 56.f : addressH, 14,
                         address[0] ? art::white : art::muted, false, false);
             if (page)
             {

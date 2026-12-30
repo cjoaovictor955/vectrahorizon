@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<title>Caixa de entrada sintética</title>
+<style>
+  /* Estrutura de referência: github.com/roundcube/larry/blob/master/templates/mail.html.
+     Conteúdo, CSS e ícones locais. Os divisores e as linhas têm dimensões fixas. */
+  * { box-sizing:border-box }
+  body { margin:0; font:13px Arial,sans-serif; background:#d6d9dc; color:#333 }
+  a { color:inherit; text-decoration:none }
+  #topline { height:26px; padding:5px 16px; background:#333; color:#ddd; text-align:right }
+  #topnav { height:48px; padding:0 16px; background:linear-gradient(#52585c,#34383b); color:white; line-height:48px }
+  #topnav strong { font-size:19px }
+  #taskbar { float:right }
+  #taskbar a { display:inline-block; padding:0 20px }
+  #taskbar .selected { background:#1c2024 }
+  #mainscreen { position:absolute; inset:74px 12px 12px }
+  #messagetoolbar { display:flex; height:60px; align-items:center; gap:4px }
+  .toolbar .button { display:block; text-align:center; width:74px; font-size:12px }
+  .toolbar .button::before, .attachment { display:block; content:""; margin:0 auto 4px; width:22px; height:18px;
+    background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath fill='%2380bde0' stroke='%23315873' d='M1 2H21V16H1ZM1 2L11 10L21 2'/%3E%3C/svg%3E") no-repeat center / contain }
+  .toolbar .disabled { opacity:.45; pointer-events:none }
+  #messagesearchtools { display:flex; gap:10px; position:absolute; right:0; top:16px }
+  input,select { height:28px; padding:3px 8px; border:1px solid #999; font:13px Arial }
+  #quicksearchbox { width:220px }
+  #mainscreencontent { position:absolute; inset:60px 0 0 }
+  #mailview-left, #mailview-right, .uibox, .splitter { position:absolute; inset:0 }
+  #mailview-left { width:210px }
+  #mailview-right { left:222px }
+  .splitter.v { left:210px; width:12px; cursor:col-resize }
+  .splitter.h { top:330px; height:12px; cursor:row-resize }
+  .uibox { border:1px solid #94999d; background:white; overflow:hidden }
+  #mailview-top { height:330px }
+  #mailview-bottom { top:342px }
+  #mailpreviewframe,iframe { border:0; width:100%; height:100% }
+  #mailboxlist { margin:0; padding:0; list-style:none }
+  #mailboxlist a { display:block; height:32px; line-height:32px; padding:0 14px }
+  #messagelistcontainer { height:298px; overflow:auto }
+  table { border-collapse:collapse; table-layout:fixed; width:100%; font:13px Arial }
+  th,td { border-bottom:1px solid #ddd; height:27px; padding:0 9px; text-align:left }
+  th { position:sticky; top:0; background:linear-gradient(#fafafa,#d5d6d7); color:#444 }
+  tr.even td { background:#f5f5f5 }
+  .unread { font-weight:bold }
+  .listing .selected td, #mailboxlist .selected a { background:#017cb4; color:white }
+  #messagelistfooter, .boxfooter { position:absolute; inset:auto 0 0; padding:7px 12px; height:30px;
+    background:linear-gradient(#f2f2f2,#ccc); border-top:1px solid #aaa }
+  #message { position:absolute; bottom:24px; left:50%; transform:translateX(-50%) }
+  .warning { padding:9px 17px; border:1px solid #c58327; background:#ffdf95; color:#542800 }
+</style>
+<body class="minwidth task-mail">
+<div id="header">
+  <div id="topline">Ambiente de testes · Sem conexão externa</div>
+  <div id="topnav"><strong>Correio de amostra</strong>
+    <div id="taskbar"><a class="button-mail selected" href="#correio">E-mail</a><a href="#contatos">Contatos</a><a href="#opcoes">Opções</a></div>
+  </div>
+</div>
+<div id="mainscreen">
+  <div id="messagetoolbar" class="toolbar" role="toolbar" aria-label="Ações">
+    <a href="#atualizar" class="button checkmail">Atualizar</a><a href="#novo" class="button compose">Escrever</a>
+    <a href="#responder" class="button reply disabled" aria-disabled="true" tabindex="-1">Responder</a>
+    <a href="#marcar" class="button mark">Marcar</a>
+  </div>
+  <div id="messagesearchtools">
+    <div id="searchfilter"><select aria-label="Filtro" id="messagessearchfilter"><option>Todas</option><option>Não lidas</option></select></div>
+    <div id="quicksearchbar" class="searchbox" role="search"><input id="quicksearchbox" aria-label="Pesquisar"></div>
+  </div>
+  <div id="mainscreencontent" class="desktop">
+    <div id="mailview-left"><div id="mailboxcontainer" class="uibox listbox" role="navigation">
+      <div id="folderlist-content" class="scroller withfooter"><ul id="mailboxlist" class="treelist listing folderlist">
+        <li class="mailbox inbox selected"><a href="#caixa">Entrada</a></li><li class="mailbox drafts"><a href="#rascunhos">Rascunhos</a></li>
+        <li class="mailbox sent"><a href="#enviados">Enviados</a></li><li class="mailbox trash"><a href="#lixeira">Lixeira</a></li>
+      </ul></div><div id="folderlist-footer" class="boxfooter">Uso simulado · 0%</div>
+    </div></div>
+    <div class="splitter v" role="separator" aria-orientation="vertical"></div>
+    <div id="mailview-right" role="main">
+      <div id="mailview-top" class="uibox">
+        <div id="messagelistcontainer" class="boxlistcontent" tabindex="-1">
+          <table id="messagelist" class="listing messagelist"><thead><tr>
+            <th style="width:25%">Origem</th><th>Assunto</th><th style="width:15%">Data</th><th style="width:50px">Tipo</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+        <div id="messagelistfooter"><a id="listselectmenulink" href="#lista">Selecionar</a></div>
+      </div>
+      <div class="splitter h" role="separator" aria-orientation="horizontal"></div>
+      <div id="mailview-bottom" class="uibox"><div id="mailpreviewframe" class="iframebox">
+        <iframe id="messagecontframe" title="Prévia" srcdoc="<p style='color:#697380;font:14px Arial;text-align:center'>Área de prévia sem conteúdo</p>"></iframe>
+      </div></div>
+    </div>
+  </div>
+</div>
+<div id="message"><div class="warning" role="alert">Aviso de teste · Modo local</div></div>
+<script>
+  const body = document.querySelector("tbody");
+  for (let n = 1; n <= 16; n++) {
+    const row = body.insertRow();
+    row.className = "message " + (n % 2 ? "odd" : "even") + (n === 3 ? " selected" : n % 4 === 2 ? " unread" : "");
+    row.innerHTML = '<td class="from">Laboratório ' + n + '</td><td class="subject"><a href="#amostra-' + n +
+      '">Amostra sintética ' + n + '</a></td><td class="date">Dia ' + n + '</td><td class="attachment-cell">' +
+      (n % 3 ? "" : '<span class="attachment" title="Ícone de teste"></span>') + '</td>';
+  }
+  body.addEventListener("click", event => {
+    const row = event.target.closest("tr");
+    if (!row) return;
+    body.querySelector(".selected")?.classList.remove("selected");
+    row.classList.add("selected");
+  });
+</script>
+</body>
+</html>

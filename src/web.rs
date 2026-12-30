@@ -234,8 +234,7 @@ pub fn create(
     #[cfg(not(feature = "dev-mcp"))]
     let private = session.is_some();
     let id = tab.id;
-    let page = tab.page.clone();
-    let committed = page.clone();
+    let committed = Rc::clone(&tab.page);
     let builder = if private {
         WebViewBuilder::new()
     } else {
@@ -275,13 +274,6 @@ pub fn create(
         .with_autoplay(false)
         .with_hotkeys_zoom(true)
         .with_initialization_script_for_main_only(init, false)
-        .with_navigation_handler(move |url| {
-            #[cfg(feature = "dev-mcp")]
-            if !crate::mcp::ai_allows(&url) {
-                return false;
-            }
-            page.start(url, private)
-        })
         .with_permission_handler(|_| PermissionResponse::Deny)
         .with_document_title_changed_handler(move |s| {
             if !private {
@@ -340,7 +332,8 @@ pub fn create(
         settings
             .cast::<ICoreWebView2Settings8>()?
             .SetIsReputationCheckingRequired(true)?;
-        view.controller()
+        let controller = view.controller();
+        controller
             .cast::<ICoreWebView2Controller4>()?
             .SetAllowExternalDrop(false)?;
         let mut token = 0;
@@ -439,12 +432,21 @@ pub fn create(
                 &mut token,
             )?;
         }
-        // Wry registers the policy handler above first. Observe its decision
-        // before the response headers, while keeping redirects under one ID.
         let starting = Rc::clone(&tab.page);
+        // The builder creates a blank view. Apply the policy and track loading
+        // in one handler before Tab::load, including policy checks on every hop.
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else { return Ok(()) };
+                let mut cancelled = BOOL::default();
+                let mut uri = PWSTR::null();
+                let accepted = args.Cancel(&mut cancelled).is_ok()
+                    && !cancelled.as_bool()
+                    && args.Uri(&mut uri).is_ok()
+                    && starting.start(take_pwstr(uri), private);
+                if !accepted {
+                    args.SetCancel(true)?;
+                }
                 if !starting.paused()
                     && let Some(core) = sender
                 {
@@ -455,16 +457,12 @@ pub fn create(
                 if redirect.as_bool() {
                     return Ok(());
                 }
-                let mut cancelled = BOOL::default();
-                args.Cancel(&mut cancelled)?;
-                if cancelled.as_bool() {
-                    if starting.navigation.finish_request() {
-                        post(Msg::Loading(id));
-                    }
-                } else {
+                if accepted {
                     let mut navigation = 0;
                     args.NavigationId(&mut navigation)?;
                     starting.navigation.start(navigation);
+                    post(Msg::Loading(id));
+                } else if starting.navigation.finish_request() {
                     post(Msg::Loading(id));
                 }
                 Ok(())
@@ -585,7 +583,7 @@ pub fn create(
             &mut token,
         )?;
         let page = Rc::clone(&tab.page);
-        view.controller().add_ZoomFactorChanged(
+        controller.add_ZoomFactorChanged(
             &ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(controller) = sender {
                     page.navigation.read_zoom(&controller, id)?;
@@ -594,8 +592,8 @@ pub fn create(
             })),
             &mut token,
         )?;
-        tab.page.navigation.read_zoom(&view.controller(), id)?;
-        view.controller().add_GotFocus(
+        tab.page.navigation.read_zoom(&controller, id)?;
+        controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
                 post(Msg::PaneFocused(id));
                 Ok(())
@@ -603,7 +601,7 @@ pub fn create(
             &mut token,
         )?;
         let keys = Rc::clone(&tab.page);
-        view.controller().add_AcceleratorKeyPressed(
+        controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;

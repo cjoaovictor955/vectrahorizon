@@ -528,6 +528,7 @@ mod tests {
         assert!(fs::write(&path, b"tamper").is_err());
         drop(release);
         assert_eq!(cached(&dir, previous)?.unwrap().number, current);
+        assert_eq!(cached(&dir, "1.9.0")?.unwrap().number, current);
         let offline = refresh(
             &dir,
             "https://updates.test",

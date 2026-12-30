@@ -22,6 +22,207 @@
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
   }
 
+  // Look up only fixed shell IDs. Never inspect message bodies, frames,
+  // row data or form values. An incomplete mail view gets no generic rules.
+  const byId = id => document.getElementById(id);
+  const screen = byId('mainscreen');
+  if (screen && (byId('composebody') || byId('composeform') || byId('messagebody'))) return;
+  const toolbar = screen && byId('messagetoolbar');
+  if (toolbar) {
+    const folders = byId('mailboxcontainer');
+    const list = byId('messagelistcontainer');
+    const table = byId('messagelist');
+    if (mode === 'reading' || document.designMode === 'on' || document.body?.isContentEditable ||
+        !screen.contains(toolbar) || !toolbar.matches('.toolbar') ||
+        !screen.contains(folders) || !folders.contains(byId('mailboxlist')) ||
+        !screen.contains(list) || table?.localName !== 'table' || !list.contains(table)) return;
+    if (!sheets.includes(window[Symbol.for('VectraHorizon.siteDark')]?.sheet) &&
+        !lightSurface(getComputedStyle(document.body), true, true)) return;
+    // Preserve sprite sheets, column metrics, row heights and splitter bounds.
+    // Use the same layer order even if the dark sheet was enabled first.
+    install(`
+      @layer vh-modern, vh-dark;
+      @media screen and (forced-colors: none) {
+        @layer vh-modern {
+          body {
+            background-color: light-dark(#e7eef5, #121a24) !important;
+          }
+          #mainscreen {
+            --vh-panel: light-dark(#fff, #1c2734);
+            --vh-rail: light-dark(#f6f9fc, #192432);
+            --vh-edge: light-dark(#cfdae6, #394a5d);
+            --vh-ink: light-dark(#172f46, #e3edf8);
+            --vh-secondary: light-dark(#50647b, #b1c2d6);
+            --vh-link: light-dark(#005f72, #74e0d7);
+            --vh-hover: light-dark(#e7f1fa, #293d51);
+            --vh-current: light-dark(#d3eeec, #154548);
+            --vh-marker: light-dark(#00766c, #62ddcb);
+          }
+          #topline, #topnav {
+            background-color: #152c43 !important;
+            background-blend-mode: darken !important;
+            color: #ecf5ff !important;
+            border-color: #152c43 !important;
+            box-shadow: none !important;
+          }
+          #topnav {
+            border-radius: 0 0 16px 16px !important;
+            box-shadow: 0 3px 8px #122d4620 !important;
+          }
+          #topline a:not(.disabled), #taskbar a:not(.disabled) {
+            color: #eef6ff !important;
+            text-shadow: none !important;
+          }
+          #taskbar a:not(.disabled):is(:hover, .button-selected, .selected, [aria-current="page"]) {
+            border-radius: 18px !important;
+            background-color: #345570 !important;
+            box-shadow: inset 0 0 0 5px #152c43 !important;
+          }
+          #taskbar a:not(.disabled):is(.button-selected, .selected, [aria-current="page"]) {
+            color: #98f2e4 !important;
+            background-color: #214e59 !important;
+          }
+          #messagetoolbar a.button:not(.disabled, [aria-disabled="true"]) {
+            color: var(--vh-ink) !important;
+            text-shadow: none !important;
+            border-radius: 10px !important;
+          }
+          #messagetoolbar a.button.compose:not(.disabled, [aria-disabled="true"]) {
+            background-color: var(--vh-current) !important;
+            color: var(--vh-link) !important;
+            box-shadow: 0 0 0 2px var(--vh-current), 0 0 0 3px color-mix(in srgb, var(--vh-marker) 32%, transparent) !important;
+          }
+          #messagetoolbar a.button:not(.disabled, [aria-disabled="true"]):is(:hover, .pressed, [aria-expanded="true"]) {
+            color: var(--vh-link) !important;
+            background-color: var(--vh-panel) !important;
+            box-shadow: inset 0 0 0 1px var(--vh-edge) !important;
+          }
+          #quicksearchbar {
+            background-color: var(--vh-panel) !important;
+            border-color: var(--vh-edge) !important;
+            border-radius: 12px !important;
+            box-shadow: inset 0 0 0 1px var(--vh-edge) !important;
+          }
+          #quicksearchbar:focus-within {
+            box-shadow: 0 0 0 2px var(--vh-marker), 0 2px 6px #122d4620 !important;
+          }
+          #quicksearchbar #quicksearchbox:focus-visible {
+            outline: 2px solid var(--vh-marker) !important;
+            outline-offset: -1px !important;
+          }
+          #quicksearchbox, #messagessearchfilter {
+            color: var(--vh-ink) !important;
+            background-color: var(--vh-panel) !important;
+            border-color: var(--vh-edge) !important;
+            border-radius: 10px !important;
+          }
+          #mailboxcontainer, #mailview-top, #mailview-bottom {
+            border-color: var(--vh-edge) !important;
+            border-radius: 16px !important;
+            box-shadow: 0 3px 10px #0d243414 !important;
+          }
+          #mailboxcontainer, #folderlist-content, #mailboxlist {
+            background-color: var(--vh-rail) !important;
+          }
+          #mailboxlist li:not(.disabled) {
+            border-color: var(--vh-edge) !important;
+          }
+          #mailboxlist li:not(.disabled) > a {
+            color: var(--vh-ink) !important;
+            text-shadow: none !important;
+            border-radius: 13px !important;
+            box-shadow: inset 0 0 0 3px var(--vh-rail) !important;
+          }
+          #mailboxlist li:not(.disabled) > a:hover {
+            background-color: var(--vh-hover) !important;
+          }
+          #mailboxlist li:is(.selected, [aria-selected="true"]) > a {
+            background-color: #11685f !important;
+            color: white !important;
+            box-shadow: inset 0 0 0 3px var(--vh-rail), inset 6px 0 #62e6cc !important;
+          }
+          #mailboxlist li.unread:not(.selected, [aria-selected="true"]) > a {
+            color: var(--vh-link) !important;
+          }
+          #mailview-top, #messagelistcontainer, #messagelist {
+            background-color: var(--vh-panel) !important;
+          }
+          #messagelistcontainer .messagelist > thead > tr > :is(th, td),
+          #messagelist > thead > tr > :is(th, td) {
+            color: var(--vh-secondary) !important;
+            background-color: var(--vh-rail) !important;
+            background-blend-mode: soft-light !important;
+            border-color: var(--vh-edge) !important;
+            text-shadow: none !important;
+            box-shadow: inset 0 -1px var(--vh-edge) !important;
+          }
+          #messagelistcontainer .messagelist > thead a,
+          #messagelist > thead a {
+            color: var(--vh-ink) !important;
+            text-shadow: none !important;
+          }
+          /* Paint gutters inside the existing cells, including collapsed tables. */
+          #messagelist > tbody > tr:not(.error, .warning, [role="alert"]) {
+            --vh-row: light-dark(#f4f7fa, #243344);
+            --vh-label: var(--vh-ink);
+            --vh-stripe: transparent;
+            & > td:not([bgcolor], .warning, .error) {
+              color: var(--vh-label) !important;
+              background-color: var(--vh-row) !important;
+              border-bottom-color: var(--vh-panel) !important;
+              box-shadow: inset 0 1px var(--vh-panel), inset 0 -1px var(--vh-panel) !important;
+              &:first-child {
+                border-radius: 10px 0 0 10px !important;
+                box-shadow: inset 3px 0 0 1px var(--vh-panel), inset 7px 0 var(--vh-stripe) !important;
+              }
+              &:last-child {
+                border-radius: 0 10px 10px 0 !important;
+                box-shadow: inset -3px 0 0 1px var(--vh-panel) !important;
+              }
+            }
+            & > td:not([bgcolor], .warning, .error) :is(a, span.fromto, span.date, span.size) {
+              color: var(--vh-label) !important;
+            }
+            &.unread {
+              --vh-row: light-dark(#e8f3ff, #28405a);
+              --vh-label: light-dark(#124575, #d6e9ff);
+            }
+            &:hover { --vh-row: var(--vh-hover); }
+            &:is(.selected, [aria-selected="true"]) { --vh-row: var(--vh-current); }
+            &:is(.selected, [aria-selected="true"], .focused) {
+              --vh-stripe: var(--vh-marker);
+            }
+            &.flagged { --vh-label: light-dark(#a32d1b, #ffb09c); }
+            &.deleted { --vh-label: var(--vh-secondary); }
+          }
+          #messagelist > tbody > tr:not(.error, .warning, [role="alert"]) > td :is(.date, .size) {
+            font-variant-numeric: tabular-nums;
+          }
+          #folderlist-footer, #messagelistfooter {
+            --vh-surround: var(--vh-panel);
+            border-color: var(--vh-surround) !important;
+            border-radius: 13px !important;
+            background-color: #253d54 !important;
+            background-blend-mode: multiply !important;
+            color: #edf6ff !important;
+            box-shadow: inset 0 0 0 3px var(--vh-surround) !important;
+          }
+          #folderlist-footer { --vh-surround: var(--vh-rail); }
+          :is(#folderlist-footer, #messagelistfooter) :is(.countdisplay, a:not(.disabled)) {
+            color: #f2f7ff !important;
+            font-variant-numeric: tabular-nums;
+            text-shadow: none !important;
+          }
+          :is(#taskbar, #messagetoolbar, #mailboxlist, #messagelist, #messagelistfooter, #folderlist-footer)
+            :focus-visible {
+            outline: 2px solid currentColor !important;
+            outline-offset: -2px !important;
+          }
+        }
+      }`);
+    return;
+  }
+
   // Opt-in prose spacing, independent of the site's palette and layout theme.
   if (mode === 'reading') {
     if (document.designMode === 'on') return;
@@ -40,10 +241,78 @@
     return;
   }
 
+  // A portal may have menus, data grids and forms in the same column. Keep
+  // its own contrast, branding and dimensions; enhance only the named regions.
+  const portal = [
+    ['topo', 'menu', 'conteudo', 'rodape'],
+    ['cabecalho', 'menuPrincipal', 'conteudo', 'rodape'],
+    ['portal-top', 'portal-globalnav', 'portal-column-content', 'portal-footer'],
+    ['portal-header', 'portal-globalnav', 'content', 'portal-footer'],
+  ].find(([top, menu, main, bottom]) => {
+    if (!byId(top)) return false;
+    const nav = byId(menu);
+    const content = byId(main);
+    return nav && content && byId(bottom) && !nav.contains(content) &&
+      !content.contains(nav) && !content.isContentEditable &&
+      !content.matches('[role="application"], [role="dialog"], [role="grid"]');
+  });
+  if (portal) {
+    if (document.designMode === 'on' || document.body?.isContentEditable) return;
+    // Only the literals above can reach these selectors.
+    const [top, menu, main, bottom] = portal.map(id => '#' + id);
+    install(`
+      @media screen and (forced-colors: none) {
+        ${top}, ${bottom} {
+          border-radius: 12px;
+          box-shadow: 0 2px 6px #0e243812, inset 0 -1px color-mix(in srgb, currentColor 12%, transparent);
+        }
+        ${menu} {
+          border-radius: 12px;
+          box-shadow: inset 0 0 0 3px color-mix(in srgb, currentColor 6%, transparent), 0 2px 6px #122f4512;
+        }
+        ${menu} a[href]:not([role], .disabled, [aria-disabled="true"]) {
+          border-radius: 8px;
+          text-underline-offset: .2em;
+          &:hover { box-shadow: inset 0 -2px currentColor; }
+        }
+        ${menu} :is(.selected, .current, .active) > a[href],
+        ${menu} a[aria-current="page"] {
+          box-shadow: inset 0 -3px currentColor;
+          text-decoration-thickness: .12em;
+        }
+        :is(${menu}, ${main}, ${bottom}) a[href]:focus-visible {
+          outline: 2px solid currentColor;
+          outline-offset: 2px;
+          text-decoration: underline;
+        }
+        ${main} :is(h1, h2, .documentFirstHeading):not([role], [style]) {
+          text-wrap: balance;
+          text-decoration-skip-ink: auto;
+        }
+        ${main} :is(.panel, .portlet, .painel, .box, fieldset):not([style], [role], .error, .warning, .alert) {
+          border-radius: 15px;
+          box-shadow: 0 3px 8px #162e4310, inset 0 0 0 3px color-mix(in srgb, currentColor 5%, transparent),
+            inset 0 0 0 4px color-mix(in srgb, currentColor 13%, transparent);
+        }
+        ${main} table:not([role], [background], [bgcolor], [style], .layout, .calendar):has(> thead > tr > th) {
+          & > thead > tr > th:not([style], [role]) {
+            box-shadow: inset 0 -2px color-mix(in srgb, currentColor 28%, transparent);
+          }
+          & > tbody > tr:not([role], [bgcolor], .error, .warning, .alert, .selected)
+            > td:not([role], [style], [bgcolor], [background], .error, .warning, .alert) {
+            font-variant-numeric: tabular-nums;
+            box-shadow: inset 0 -1px color-mix(in srgb, currentColor 13%, transparent);
+          }
+          & > tbody > tr:focus-within { outline: 1px solid currentColor; outline-offset: -1px; }
+        }
+      }`);
+    return;
+  }
+
   // The legacy theme paints both html and body. If the body lets the root
   // show through, check that surface too. Keep unfamiliar palettes intact.
-  function lightSurface(style, checkRoot) {
-    if (style.backgroundImage !== 'none' || /^(only )?dark$/.test(style.colorScheme)) return false;
+  function lightSurface(style, checkRoot, keepImage = false) {
+    if ((!keepImage && style.backgroundImage !== 'none') || /^(only )?dark$/.test(style.colorScheme)) return false;
     const color = style.backgroundColor;
     if (!/^(?:rgba?|oklab|oklch)\(/.test(color) || color.includes('none')) return false;
     const values = color.match(/[-+]?[\d.]+(?:e[-+]?\d+)?/gi)?.map(Number);
@@ -52,7 +321,7 @@
     // A neutral RGB near the existing cutoff has OKLab lightness near 0.58.
     const light = color.startsWith('rgb') ? x + y + z >= 370 : x >= 0.58;
     if (alpha !== 0 && !light) return false;
-    return !checkRoot || alpha === 1 || lightSurface(getComputedStyle(document.documentElement), false);
+    return !checkRoot || alpha === 1 || lightSurface(getComputedStyle(document.documentElement), false, keepImage);
   }
 
   // Classify structure, never domain names or page text. On application shells

@@ -152,13 +152,13 @@ impl Browser {
             .checked(modes.dark),
             Choice::new(
                 "Modo Moderno · Automático",
-                "Só em páginas com visual antigo",
+                "Detecta sites antigos e caixas de entrada",
             )
             .detail()
             .checked(modes.modern == Modern::Automatic),
             Choice::new(
                 "Modo Moderno · Manual",
-                "Ajusta a leitura mesmo sem detecção",
+                "Atualiza o visual em páginas compatíveis",
             )
             .detail()
             .checked(modes.modern == Modern::Manual),

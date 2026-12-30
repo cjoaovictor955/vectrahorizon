@@ -57,7 +57,7 @@ fn main() {
     snapshot_script();
     resources();
     println!("cargo:rerun-if-changed=native/shell.cpp");
-    for header in ["style", "appearance", "customize", "work"] {
+    for header in ["style", "appearance", "customize", "work", "frame"] {
         println!("cargo:rerun-if-changed=native/{header}.hpp");
     }
     println!("cargo:rustc-link-lib=comdlg32");

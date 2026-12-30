@@ -174,6 +174,21 @@ impl Standby {
 }
 
 impl Tab {
+    fn can_reduce_memory(&self) -> bool {
+        !self.confirmation.waiting()
+            && self.pane.is_none()
+            && !self.private
+            && !self.loading
+            && !self.page.navigation.busy()
+            && !self.downloading
+            && !self.protected
+            && self.mix != crate::audio::Mix::Solo
+            && !self.interrupted
+            && !self.audio
+            && self.sleep == Sleep::Awake
+            && self.page.has_document()
+    }
+
     // LOW while awake, then NORMAL before TrySuspend. A failed reset remains
     // in RestoreFailed, which controller_idle excludes from suspension.
     pub(super) fn stage_game_sleep(&mut self, until: Option<Duration>) -> Option<Duration> {
@@ -228,18 +243,8 @@ impl Browser {
             return None;
         }
         let allowed = matches!(self.mode, Mode::Economy)
-            && tab.pane.is_none()
             && self.focused_since.is_none()
-            && !tab.private
-            && !tab.loading
-            && !tab.page.navigation.busy()
-            && !tab.downloading
-            && !tab.protected
-            && tab.mix != crate::audio::Mix::Solo
-            && !tab.interrupted
-            && !tab.audio
-            && tab.sleep == Sleep::Awake
-            && tab.page.has_document();
+            && tab.can_reduce_memory();
         // Most foreground events have neither a pending sample nor a
         // target to restore. Skip the controller checks and clock read.
         if !allowed && tab.recovery.is_none() && matches!(tab.standby, Standby::Normal) {
@@ -311,6 +316,34 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_confirmation_keeps_the_document_available_only_until_return_or_expiry() {
+        let mut tab = Tab::new(1, 0, false);
+        tab.page.commit("https://id.example/confirm");
+        let at = Duration::from_secs(20);
+        assert!(tab.can_reduce_memory() && tab.controller_idle(false));
+        assert!(tab.confirmation.begin(at, true));
+        assert!(!tab.can_reduce_memory() && !tab.controller_idle(false));
+        tab.confirmation.finish();
+        assert!(tab.can_reduce_memory() && tab.controller_idle(false));
+        tab.confirmation.foreground();
+        assert!(tab.confirmation.begin(at, true));
+        assert!(
+            tab.confirmation
+                .deadline(at + Duration::from_secs(119))
+                .is_some()
+        );
+        assert!(!tab.can_reduce_memory() && !tab.controller_idle(false));
+        assert!(
+            tab.confirmation
+                .deadline(at + Duration::from_secs(120))
+                .is_none()
+        );
+        assert!(tab.can_reduce_memory() && tab.controller_idle(false));
+        tab.protected = true;
+        assert!(!tab.can_reduce_memory() && !tab.controller_idle(false));
+    }
 
     #[test]
     fn early_resume_stops_at_the_ordinary_standby_deadline() {
