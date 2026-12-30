@@ -382,7 +382,7 @@ INT_PTR CALLBACK selectArea(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) noexcept
 } // namespace snap
 // Both streams are borrowed IStream pointers owned by the UI thread for this call only.
 // Return 1 for a crop, 2 for the original PNG, 0 for cancel/copy, -1 for failure.
-extern "C" int vh_crop(IStream *source, IStream *out, int test) noexcept
+extern "C" int vh_crop(IStream *source, IStream *out, int test, const RECT *viewport) noexcept
 {
     using namespace Gdiplus;
     if (!source || !out || !ui.token || ui.privacy() || FAILED(source->Seek({}, STREAM_SEEK_SET, nullptr)))
@@ -392,13 +392,19 @@ extern "C" int vh_crop(IStream *source, IStream *out, int test) noexcept
         Bitmap image(source, FALSE);
         if (image.GetLastStatus() != Ok || image.GetWidth() > 16384 || image.GetHeight() > 16384)
             return -1;
-        RECT bounds{};
-        if (!GetClientRect(ui.root, &bounds))
+        RECT client{};
+        if (!viewport || !GetClientRect(ui.root, &client))
             return -1;
-        // CapturePreview reports actual controller pixels. Anchor at the bottom
-        // of the client area even when the title bar rounds differently at DPI.
-        bounds.top = bounds.bottom - LONG(image.GetHeight());
-        if (bounds.top < 0 || bounds.right != LONG(image.GetWidth()))
+        // The selected controller can occupy either split pane. Never anchor
+        // a page snapshot to the other pane or to the browser chrome.
+        RECT bounds = *viewport;
+        if (bounds.left < 0 || bounds.top < 0 || bounds.right > client.right ||
+            bounds.bottom > client.bottom || bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+            return -2;
+        const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        const LONG pixelsX = LONG(image.GetWidth()), pixelsY = LONG(image.GetHeight());
+        // Fractional display scales can round a capture differently by a pixel.
+        if (std::abs(pixelsX - width) > 1 || std::abs(pixelsY - height) > 1)
             return -2;
         POINT origin{};
         if (!ClientToScreen(ui.root, &origin))
@@ -409,7 +415,19 @@ extern "C" int vh_crop(IStream *source, IStream *out, int test) noexcept
                                            snap::selectArea, reinterpret_cast<LPARAM>(&s));
         if (choice != IDOK && choice != snap::copyResult)
             return choice == IDCANCEL ? 0 : choice < 0 ? int(choice) : -3;
-        const auto r = s.box;
+        RECT r = s.box;
+        // Preserve the original PNG when the entire viewport was selected.
+        if (r.left == 0 && r.top == 0 && r.right == width && r.bottom == height)
+            r = {0, 0, pixelsX, pixelsY};
+        else
+        {
+            // Keep edge selections inside the bitmap, including a selection
+            // spanning one entire axis on a fractionally scaled monitor.
+            OffsetRect(&r, std::clamp(pixelsX - r.right, -r.left, 0L),
+                       std::clamp(pixelsY - r.bottom, -r.top, 0L));
+            r.right = std::min(r.right, pixelsX);
+            r.bottom = std::min(r.bottom, pixelsY);
+        }
         if (r.left < 0 || r.top < 0 || r.right > LONG(image.GetWidth()) ||
             r.bottom > LONG(image.GetHeight()) || r.left >= r.right || r.top >= r.bottom)
             return -4;

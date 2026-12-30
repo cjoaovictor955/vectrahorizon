@@ -20,8 +20,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $msi = Join-Path $env:RUNNER_TEMP 'VectraHorizon-1.8.1-x64.msi'
-          Invoke-WebRequest -Uri 'https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.1/VectraHorizon-1.8.1-x64.msi' -OutFile $msi -TimeoutSec 60
+          $msi = Join-Path $env:RUNNER_TEMP 'VectraHorizon-1.9.0-x64.msi'
+          Invoke-WebRequest -Uri 'https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.9.0/VectraHorizon-1.9.0-x64.msi' -OutFile $msi -TimeoutSec 60
           ./tools/conferir_release.ps1 -Arquivo $msi | Format-List
           $copy = [IO.File]::ReadAllBytes($msi)
           $copy[1024] = $copy[1024] -bxor 1
@@ -35,7 +35,7 @@ jobs:
           if (!$rejected) { throw 'MSI adulterado aceito' }
           Write-Output 'Cópia alterada rejeitada.'
       - name: Testar JavaScript e WebAssembly
-        run: node --test tools/testar_classes.cjs tools/testar_cold.cjs src/audio/volume.test.cjs tools/wasm/test.cjs
+        run: node --test tools/testar_classes.cjs tools/testar_cold.cjs tools/testar_player.cjs tools/testar_moderno.cjs tools/testar_escuro.cjs src/audio/volume.test.cjs tools/wasm/test.cjs tools/testar_picture.cjs
   windows:
     runs-on: windows-2025
     timeout-minutes: 50

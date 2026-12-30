@@ -63,6 +63,7 @@ struct Board
     std::vector<const Row *> sections;
     // Map each visible list row back to its zero-based index in the saved project.
     std::vector<int> visibleLinks;
+    unsigned long long visibleMask[2]{};
     int flags{}, *selection{};
     wchar_t *name{};
     HFONT font{};
@@ -285,10 +286,11 @@ struct Board
         const bool edit = editing(), view = mode == Mode::Browse, confirm = confirming();
         int missing = 0;
         bool append = (flags & 1) && p.count < 128;
+        for (int index : visibleLinks)
+            if (!((&p)[index + 1].state & 3))
+                ++missing;
         for (int i = 1; i <= p.count; ++i)
         {
-            if (!((&p)[i].state & 3))
-                ++missing;
             if ((&p)[i].state & 4)
                 append = false;
         }
@@ -320,13 +322,13 @@ struct Board
         show(SearchStatus, 518, 145, 70, 26, view);
         const bool results = !visibleLinks.empty();
         show(Links, 282, edit ? 205 : 188, 484, 4 * px(46) > px(184) ? 186 : 184, results, !confirm);
-        show(Open, 281, 398, 119, 39, view, results);
-        show(Remove, 410, 398, 132, 39, view, results && p.count > 1);
+        show(Open, 281, 398, filtered ? 99 : 119, 39, view, results);
+        show(Remove, filtered ? 388 : 410, 398, filtered ? 111 : 132, 39, view, results && p.count > 1);
         SetDlgItemText(win, Queue,
                        missing ? (L"Abrir em espera  ·  " + std::to_wstring(missing)).c_str()
-                               : L"Já estão na janela");
-        show(Queue, 552, 398, 215, 39, view && !filtered, missing > 0);
-        show(ClearSearch, 552, 398, 215, 39, view && filtered);
+                               : results ? L"Já estão na janela" : L"Sem resultados");
+        show(Queue, filtered ? 507 : 552, 398, filtered ? 157 : 215, 39, view, missing > 0);
+        show(ClearSearch, 672, 398, 95, 39, view && filtered);
         show(Back, 444, 398, 128, 39, !view);
         SetDlgItemText(win, Save,
                        confirm      ? (mode == Mode::DeleteProject ? L"Apagar projeto" : L"Remover link")
@@ -359,12 +361,17 @@ struct Board
                 EndDialog(win, 0);
                 return;
             }
+            // Confirmation only disables the list. Rebuilding it here would
+            // select the first result instead of the link the user kept.
+            const bool keepLinks = confirming();
+            const bool returnToLink = mode == Mode::DeleteLink;
             mode = Mode::Browse;
             chosen = active().state;
             error.clear();
-            fillLinks();
+            if (!keepLinks)
+                fillLinks();
             refresh();
-            SetFocus(child(Projects));
+            SetFocus(child(returnToLink ? Links : Projects));
             return;
         }
         if (id == IDOK)
@@ -519,6 +526,8 @@ struct Board
             code = creating() ? 1 + source : replacing ? 14 + source : 3;
             break;
         case Queue:
+            for (int index : visibleLinks)
+                visibleMask[index / 64] |= 1ULL << (index % 64);
             code = 5;
             break;
         case Open:
@@ -651,6 +660,8 @@ struct Board
                                     : L"Abra dois sites comuns para dividir a tela.",
                         193, 483, 366, 37, 13, art::muted, false, false);
             c.label(!error.empty() ? error.c_str()
+                    : filtered && !confirming()
+                        ? L"Abrir em espera inclui só os resultados que ainda não estão na janela."
                     : GetFocus() == child(Search)
                         ? L"Busque pelo domínio ou caminho. Enter abre o link selecionado."
                         : L"Somente links comuns, com parâmetros. Abas privadas e VPN ficam de fora.",
@@ -825,9 +836,11 @@ INT_PTR CALLBACK dialog(HWND win, UINT msg, WPARAM wp, LPARAM lp) noexcept
     return FALSE;
 }
 } // namespace work
-extern "C" int vh_work(const work::Row *rows, size_t len, int flags, int *selection, wchar_t *name) noexcept
+extern "C" int vh_work(const work::Row *rows, size_t len, int flags, int *selection, wchar_t *name,
+                       unsigned long long *visibleMask) noexcept
 {
-    if (!rows || len < 2 || len > 26 * 129 || !selection || !name || !ui.root || ui.locked || ui.privacy())
+    if (!rows || len < 2 || len > 26 * 129 || !selection || !name || !visibleMask || !ui.root ||
+        ui.locked || ui.privacy())
         return -1;
     try
     {
@@ -849,8 +862,14 @@ extern "C" int vh_work(const work::Row *rows, size_t len, int flags, int *select
         }
         if (board.sections.size() < 2)
             return -1;
-        return int(DialogBoxParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(230), ui.root, work::dialog,
-                                  reinterpret_cast<LPARAM>(&board)));
+        const int result = int(DialogBoxParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(230), ui.root,
+                                              work::dialog, reinterpret_cast<LPARAM>(&board)));
+        if (result == 5)
+        {
+            visibleMask[0] = board.visibleMask[0];
+            visibleMask[1] = board.visibleMask[1];
+        }
+        return result;
     }
     catch (...)
     {

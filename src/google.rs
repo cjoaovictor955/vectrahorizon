@@ -56,14 +56,17 @@ pub(crate) fn blocked_host(host: &str) -> bool {
     regional(host, "adservice.google.") || TRACKERS.iter().any(|s| subdomain_of(host, s))
 }
 
-fn endpoint(host: &str, path: &str) -> bool {
+fn endpoint(host: &str, tail: &str) -> bool {
     if blocked_host(host) {
         return true;
     }
     let host = host.trim_end_matches('.');
+    // Most hosts have no path rules. Only split the raw WebView2 suffix when
+    // required, before decoding any escaped question marks or hash signs.
+    let path = || tail.split(['?', '#']).next().unwrap_or_default();
     if regional(host, "www.google.") || regional(host, "google.") || host == "analytics.google.com"
     {
-        let clean = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        let clean = percent_encoding::percent_decode_str(path()).decode_utf8_lossy();
         return [
             "/pagead",
             "/ccm/collect",
@@ -84,8 +87,8 @@ fn endpoint(host: &str, path: &str) -> bool {
                 .is_some_and(|s| s.is_empty() || s.starts_with('/'))
         });
     }
-    (host == "play.google.com" && path == "/log")
-        || (subdomain_of(host, "youtube.com") && path.starts_with("/api/stats/"))
+    (host == "play.google.com" && path() == "/log")
+        || (subdomain_of(host, "youtube.com") && tail.starts_with("/api/stats/"))
 }
 
 pub(crate) fn check(url: &Url) -> Result<(), &'static str> {
@@ -102,24 +105,28 @@ pub(crate) fn blocked_request(uri: &str) -> bool {
     let Some((_, rest)) = uri.split_once("://") else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
-        || authority.contains(['%', '@', '\\', '['])
-        || !authority.is_ascii()
-        || authority
-            .bytes()
-            .any(|c| c.is_ascii_control() || c.is_ascii_uppercase())
-    {
-        return Url::parse(uri).is_ok_and(|url| check(&url).is_err());
+    canonical_request(rest).unwrap_or_else(|| Url::parse(uri).is_ok_and(|url| check(&url).is_err()))
+}
+
+fn canonical_request(rest: &str) -> Option<bool> {
+    let mut authority = rest;
+    for (i, byte) in rest.bytes().enumerate() {
+        match byte {
+            b'/' | b'?' | b'#' => {
+                authority = &rest[..i];
+                break;
+            }
+            b'%' | b'@' | b'\\' | b'[' | b'A'..=b'Z' | 0..=31 | 127.. => return None,
+            _ => {}
+        }
+    }
+    if authority.is_empty() {
+        return None;
     }
     let host = authority
         .split_once(':')
         .map_or(authority, |(host, _)| host);
-    let path = rest[authority.len()..]
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-    endpoint(host, path)
+    Some(endpoint(host, &rest[authority.len()..]))
 }
 
 /// Supplemental negative mappings for speculative lookups. Custom DNS already
@@ -147,6 +154,44 @@ pub(crate) fn resolver_rules() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_requests_keep_paths_separate_from_queries_and_fragments() {
+        for (target, blocked) in [
+            ("play.google.com/log?mode=1", true),
+            ("play.google.com:443/log#section", true),
+            ("play.google.com/logs?q=/log", false),
+            ("www.google.com/collect%2Fhit?x=1", true),
+            ("www.google.com/collecting#fragment", false),
+            ("www.google.com?next=/collect", false),
+            ("m.youtube.com/api/stats/watchtime?mode=1", true),
+            ("m.youtube.com/api/stats?next=/", false),
+            ("notyoutube.com/api/stats/watchtime", false),
+            ("cdn.doubleclick.net.:8443", true),
+            ("127.0.0.1:80/collect", false),
+        ] {
+            assert_eq!(canonical_request(target), Some(blocked), "{target}");
+            let url = Url::parse(&format!("https://{target}")).unwrap();
+            assert_eq!(check(&url).is_err(), blocked, "{target}");
+        }
+    }
+
+    #[test]
+    fn unusual_authorities_require_the_full_parser() {
+        for target in [
+            "/host/path",
+            "DoubleClick.net/path",
+            "user@doubleclick.net/path",
+            "%67oogle.com/collect",
+            "site.example\\path",
+            "bücher.example/path",
+            "[::1]:3000/path",
+            "site.example\t/path",
+        ] {
+            assert_eq!(canonical_request(target), None, "{target}");
+        }
+    }
+
     #[test]
     fn tracking_targets_use_label_boundaries_and_resolver_denials() {
         for root in TRACKERS {

@@ -18,7 +18,7 @@ pub(super) enum Action {
     },
     Edit(usize, String, u8, Option<Source>),
     Delete(usize),
-    Queue(usize),
+    Queue(usize, u128),
     Open(usize, usize),
     Append(usize),
     Remove(usize, usize),
@@ -47,6 +47,7 @@ unsafe extern "C" {
         flags: i32,
         selection: *mut i32,
         name: *mut u16,
+        visible_mask: *mut u64,
     ) -> i32;
 }
 
@@ -118,8 +119,10 @@ pub(super) fn show(
         | (i32::from(tabs.iter().any(|t| t.mix == audio::Mix::Solo)) << 4);
     let mut selection = [0_i32; 3];
     let mut name = [0_u16; 33];
+    let mut visible_mask = [0_u64; 2];
     // SAFETY: all UTF-16 strings are NUL terminated and live in strings.
-    // vh_work borrows rows and only writes the three indices and 33 UTF-16 units.
+    // vh_work borrows rows synchronously and writes at most three indices,
+    // 33 UTF-16 units and two 64-bit words (one bit per project link).
     let result = unsafe {
         vh_work(
             rows.as_ptr(),
@@ -127,6 +130,7 @@ pub(super) fn show(
             flags,
             selection.as_mut_ptr(),
             name.as_mut_ptr(),
+            visible_mask.as_mut_ptr(),
         )
     };
     let [index, link, color] = selection;
@@ -158,7 +162,10 @@ pub(super) fn show(
             },
         ),
         4 if project.is_some() => Action::Delete(index),
-        5 if project.is_some() => Action::Queue(index),
+        5 if project.is_some() => Action::Queue(
+            index,
+            u128::from(visible_mask[0]) | (u128::from(visible_mask[1]) << 64),
+        ),
         6 if valid_link => Action::Open(index, link),
         7 if project.is_some() => Action::Append(index),
         8 if valid_link => Action::Remove(index, link),

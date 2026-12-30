@@ -33,6 +33,18 @@ impl Project {
             links,
         })
     }
+
+    fn retain_visible(&mut self, mut mask: u128) -> Result<()> {
+        if mask == 0 || (self.links.len() < 128 && mask >> self.links.len() != 0) {
+            return Err("Seleção de links inválida.".into());
+        }
+        self.links.retain(|_| {
+            let visible = mask & 1 != 0;
+            mask >>= 1;
+            visible
+        });
+        Ok(())
+    }
 }
 
 fn validate(projects: &[Project]) -> Result<()> {
@@ -140,24 +152,39 @@ fn load(path: &Path) -> Result<Vec<Project>> {
 
 // The panel status and the target of "Abrir link" must agree on duplicates.
 fn open_tabs(tabs: &[Tab]) -> HashMap<&str, usize> {
+    // Prefer an existing document, then a load in progress. Parked and queued
+    // tabs need navigation. Keep interrupted pages indexed to avoid retrying them.
+    let rank = |tab: &Tab| {
+        (
+            tab.interrupted,
+            tab.queued.is_some(),
+            tab.parked.is_some(),
+            tab.loading || tab.awaiting_profile || tab.awaiting_rules,
+        )
+    };
     let mut open = HashMap::new();
     for (i, tab) in tabs.iter().enumerate() {
         if let Some(address) = tab.public_address() {
-            let index = open.entry(address).or_insert(i);
-            if tabs[*index].queued.is_some() && tab.queued.is_none() {
-                *index = i;
-            }
+            open.entry(address)
+                .and_modify(|index| {
+                    if rank(tab) < rank(&tabs[*index]) {
+                        *index = i;
+                    }
+                })
+                .or_insert(i);
         }
     }
     open
 }
 
-fn missing_links(tabs: &[Tab], mut links: Vec<Url>) -> Result<Vec<Url>> {
-    // A link already loading counts as open. A private visit must never
-    // change the outcome of opening an ordinary workspace.
-    let open: HashSet<_> = tabs.iter().filter_map(Tab::public_address).collect();
-    links.retain(|url| !open.contains(url.as_str()));
-    if tabs.len() + links.len() > 128 {
+fn missing_links(
+    open: &HashMap<&str, usize>,
+    tab_count: usize,
+    mut links: Vec<Url>,
+) -> Result<Vec<Url>> {
+    // Private tabs occupy slots but their addresses never enter the panel's index.
+    links.retain(|url| !open.contains_key(url.as_str()));
+    if tab_count + links.len() > 128 {
         return Err(
             "Feche algumas abas para abrir o espaço inteiro. O limite é de 128 abas.".into(),
         );
@@ -166,14 +193,13 @@ fn missing_links(tabs: &[Tab], mut links: Vec<Url>) -> Result<Vec<Url>> {
 }
 
 impl Browser {
-    fn open_work(&mut self, project: &Project) -> Result<usize> {
-        let links = missing_links(&self.tabs, project.links.clone())?;
+    fn open_work(&mut self, name: &str, color: u8, links: Vec<Url>) -> Result<usize> {
         let count = links.len();
         if count == 0 {
             return Ok(0);
         }
         let id = tabs::available_id(&self.tabs)?;
-        let group = tabs::Group::new(id, &project.name, project.color, false)?;
+        let group = tabs::Group::new(id, name, color, false)?;
         for url in links {
             let index = self.append_tab(false)?;
             let tab = &mut self.tabs[index];
@@ -270,16 +296,20 @@ impl Browser {
                     projects[index].links.push(url);
                 }
             }
-            Action::Queue(index) => {
-                self.open_work(&projects[index])?;
+            Action::Queue(index, visible) => {
+                // This action closes the panel without saving the temporary catalog.
+                let mut project = projects.swap_remove(index);
+                project.retain_visible(visible)?;
+                let links = missing_links(&open, self.tabs.len(), project.links)?;
+                self.open_work(&project.name, project.color, links)?;
                 return Ok(());
             }
             Action::Open(index, link) => {
-                let url = &projects[index].links[link];
+                let url = projects[index].links.swap_remove(link);
                 if let Some(&at) = open.get(url.as_str()) {
                     return self.select(at);
                 }
-                return self.open_link(url.clone(), false);
+                return self.open_link(url, false);
             }
             _ => return Ok(()),
         }
@@ -331,7 +361,12 @@ pub(super) fn verify(b: &mut Browser) -> Result<()> {
     }
     let links = collect_links(&b.tabs, None);
     store(&file, &[Project::new("Pesquisa", 4, links.clone())?])?;
-    if b.open_work(&load(&file)?[0])? != 0 {
+    let reopen = |b: &mut Browser| -> Result<usize> {
+        let project = load(&file)?.remove(0);
+        let links = missing_links(&open_tabs(&b.tabs), b.tabs.len(), project.links)?;
+        b.open_work(&project.name, project.color, links)
+    };
+    if reopen(b)? != 0 {
         return Err("Link repetido ao abrir o espaço.".into());
     }
     b.tab_action(0, 96)?;
@@ -339,7 +374,7 @@ pub(super) fn verify(b: &mut Browser) -> Result<()> {
         return Err("Falha ao desafixar a aba.".into());
     }
     b.close(0)?;
-    if b.open_work(&load(&file)?[0])? != 1
+    if reopen(b)? != 1
         || b.current().id != active
         || b.tabs[1].view.is_some()
         || b.tabs[1].queued.as_ref() != links.first()
@@ -377,7 +412,7 @@ mod tests {
             ["/0", "/2"]
         );
         assert_eq!(collect_links(&tabs, None).len(), 3);
-        let missing = missing_links(&tabs[..2], links)?;
+        let missing = missing_links(&open_tabs(&tabs[..2]), 2, links)?;
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].path(), "/2");
         Ok(())
@@ -391,7 +426,7 @@ mod tests {
         let mut private = Tab::new(2, 0, true);
         private.url = "https://example.org/private".into();
         let links = vec![Url::parse(&loading.url)?, Url::parse(&private.url)?];
-        let missing = missing_links(&[loading, private], links)?;
+        let missing = missing_links(&open_tabs(&[loading, private]), 2, links)?;
         assert_eq!(
             missing.iter().map(Url::path).collect::<Vec<_>>(),
             ["/private"]
@@ -420,13 +455,90 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_project_prefers_a_ready_copy_without_reloading_a_parked_tab() -> Result<()> {
+        let url = Url::parse("https://example.org/tasks")?;
+        let mut parked = Tab::new(1, 0, false);
+        parked.parked = Some(url.clone());
+        let mut loading = Tab::new(2, 0, false);
+        loading.url = url.to_string();
+        loading.loading = true;
+        let mut ready = Tab::new(3, 0, false);
+        ready.url = url.to_string();
+        let mut tabs = [parked, loading, ready];
+        assert_eq!(open_tabs(&tabs[..2])[url.as_str()], 1);
+        assert_eq!(open_tabs(&tabs)[url.as_str()], 2);
+        tabs.reverse();
+        assert_eq!(open_tabs(&tabs)[url.as_str()], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_copy_never_masks_a_usable_project_tab() -> Result<()> {
+        let url = Url::parse("https://example.org/tasks")?;
+        let mut interrupted = Tab::new(1, 0, false);
+        interrupted.url = url.to_string();
+        interrupted.interrupted = true;
+        let mut queued = Tab::new(2, 0, false);
+        queued.queued = Some(url.clone());
+        let mut tabs = [interrupted, queued];
+        // A lone interrupted page still occupies its slot and must not be reopened.
+        assert!(missing_links(&open_tabs(&tabs[..1]), 1, vec![url.clone()])?.is_empty());
+        assert_eq!(open_tabs(&tabs)[url.as_str()], 1);
+        tabs.reverse();
+        assert_eq!(open_tabs(&tabs)[url.as_str()], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_queue_counts_only_visible_missing_links_in_project_order() -> Result<()> {
+        let links = (0..128)
+            .map(|i| Url::parse(&format!("https://example.org/{i}")))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut project = Project::new("Pesquisa", 0, links)?;
+        project.retain_visible((1 << 1) | (1 << 63) | (1 << 64) | (1 << 127))?;
+        let open = HashMap::from([("https://example.org/63", 0)]);
+        assert!(missing_links(&open, 126, project.links.clone()).is_err());
+        let missing = missing_links(&open, 125, project.links)?;
+        assert_eq!(
+            missing.iter().map(Url::path).collect::<Vec<_>>(),
+            ["/1", "/64", "/127"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_queue_rejects_empty_or_out_of_range_selections() -> Result<()> {
+        let mut project = Project::new("Teste", 0, vec![Url::parse("https://example.org/")?])?;
+        assert!(project.retain_visible(0).is_err());
+        assert!(project.retain_visible(3).is_err());
+        assert_eq!(project.links.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_fits_exactly_after_skipping_open_links_and_preserves_order() -> Result<()> {
+        let open = HashMap::from([("https://example.org/a?task=1", 0)]);
+        let links = vec![
+            Url::parse("https://example.org/b")?,
+            Url::parse("https://example.org/a?task=1")?,
+            Url::parse("https://example.org/a?task=2")?,
+        ];
+        let missing = missing_links(&open, 126, links)?;
+        assert_eq!(
+            missing.iter().map(Url::as_str).collect::<Vec<_>>(),
+            ["https://example.org/b", "https://example.org/a?task=2"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn refuses_partial_restore_when_no_slots_remain() -> Result<()> {
         let tabs: Vec<_> = (1..=127).map(|id| Tab::new(id, 0, false)).collect();
         let links = vec![
             Url::parse("https://a.example/")?,
             Url::parse("https://b.example/")?,
         ];
-        assert!(missing_links(&tabs, links).is_err());
+        assert!(missing_links(&open_tabs(&tabs), tabs.len(), links).is_err());
         Ok(())
     }
 

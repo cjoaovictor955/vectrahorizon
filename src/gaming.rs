@@ -19,6 +19,97 @@ fn graphics_available() -> bool {
         && wry::webview_version().is_ok_and(|version| tested_compositor(&version))
 }
 
+// Both switches are environment-wide. Do not change the command line when
+// the last ordinary view closes and reopens in the same browser process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Graphics {
+    System,
+    Queue,
+    Compact,
+}
+
+const COMPACT: &str = "vectra-webgl-2x";
+
+fn marker_enabled(path: &std::path::Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Preferência gráfica inválida.",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Graphics {
+    fn read(path: &std::path::Path) -> Self {
+        // An opt-out, an unreadable preference or a foreign file must never
+        // enable the lower sample count.
+        if !matches!(marker_enabled(path), Ok(false)) {
+            Self::System
+        } else if marker_enabled(&path.with_file_name(COMPACT)).unwrap_or(false) {
+            Self::Compact
+        } else {
+            Self::Queue
+        }
+    }
+
+    pub(super) fn arguments(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Queue => Some("--enable-features=BufferQueue"),
+            Self::Compact => Some("--enable-features=BufferQueue --webgl-msaa-sample-count=2"),
+        }
+    }
+}
+
+// A bad marker must not disable unrelated game and sound controls.
+fn graphics_choices(items: &mut Vec<Choice>, path: &std::path::Path) -> [Option<usize>; 2] {
+    let mut actions = [None; 2];
+    let title = "Economizar memória de vídeo";
+    let hint = "Preferência inválida ou inacessível.";
+    let Ok(system) = marker_enabled(path) else {
+        items.push(Choice::heading(title, hint));
+        return actions;
+    };
+    items.push(
+        Choice::new(
+            title,
+            "Experimental · Reinicie o navegador e os apps de sites.",
+        )
+        .detail()
+        .divider()
+        .checked(!system),
+    );
+    actions[0] = Some(items.len());
+    if !system {
+        let name = "Reduzir suavização do WebGL";
+        match marker_enabled(&path.with_file_name(COMPACT)) {
+            Ok(enabled) => {
+                items.push(
+                    Choice::new(name, "Pode serrilhar bordas. Reinicie navegador e apps.")
+                        .detail()
+                        .checked(enabled),
+                );
+                actions[1] = Some(items.len());
+            }
+            Err(_) => items.push(Choice::heading(name, hint)),
+        }
+    }
+    actions
+}
+
+fn toggle_graphics(path: &std::path::Path) -> Result<()> {
+    if marker_enabled(path)? {
+        std::fs::remove_file(path)?;
+    } else {
+        std::fs::create_dir_all(path.parent().ok_or("Perfil indisponível.")?)?;
+        std::fs::File::create_new(path)?;
+    }
+    Ok(())
+}
+
 pub(super) fn sleep_at(idle: Duration, external: bool) -> Duration {
     idle + Duration::from_millis(if external { 250 } else { 500 })
 }
@@ -51,15 +142,14 @@ impl Browser {
         Some(self.ctx.data_directory()?.join("vectra-system-compositor"))
     }
 
-    pub(super) fn use_buffer_queue(&self) -> bool {
+    pub(super) fn graphics(&self) -> Graphics {
         // A hosted site and a full window use the same user data folder.
         // A different command line while the previous environment is retiring
         // fails WebView2 creation with ERROR_INVALID_STATE. Apply changes on restart.
-        *self.buffer_queue.get_or_init(|| {
-            graphics_available()
-                && self
-                    .graphics_preference()
-                    .is_some_and(|file| matches!(file.try_exists(), Ok(false)))
+        *self.graphics.get_or_init(|| {
+            self.graphics_preference()
+                .filter(|_| graphics_available())
+                .map_or(Graphics::System, |path| Graphics::read(&path))
         })
     }
 
@@ -149,32 +239,17 @@ impl Browser {
             ));
         }
         let preference = self.graphics_preference().filter(|_| graphics_available());
-        let graphics_action = items.len() + 1;
-        if let Some(path) = &preference {
-            items.push(
-                Choice::new(
-                    "Economizar memória de vídeo",
-                    "Experimental · Reinicie o navegador e os apps de sites.",
-                )
-                .detail()
-                .divider()
-                .checked(!path.try_exists()?),
-            );
-        }
+        let actions = preference
+            .as_deref()
+            .map(|path| graphics_choices(&mut items, path));
         match choices(&items)? {
-            action if action == graphics_action => {
+            action if actions.is_some_and(|a| a.contains(&Some(action))) => {
                 let path = preference.ok_or("Opção gráfica indisponível.")?;
-                if path.try_exists()? {
-                    let metadata = path.symlink_metadata()?;
-                    if !metadata.is_file() || metadata.len() != 0 {
-                        return Err("Preferência gráfica inválida.".into());
-                    }
-                    std::fs::remove_file(path)?;
+                if actions.is_some_and(|a| a[0] == Some(action)) {
+                    toggle_graphics(&path)
                 } else {
-                    std::fs::create_dir_all(path.parent().ok_or("Perfil indisponível.")?)?;
-                    std::fs::File::create_new(path)?;
+                    toggle_graphics(&path.with_file_name(COMPACT))
                 }
-                Ok(())
             }
             2 => self.play_outside(),
             3 if t.game => {
@@ -193,7 +268,47 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
-    use super::tested_compositor;
+    use super::{COMPACT, Graphics, tested_compositor, toggle_graphics};
+
+    #[test]
+    fn reduced_samples_need_opt_in_and_respect_the_system_compositor() {
+        let dir = std::env::temp_dir().join(format!(
+            "vh-graphics-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("system");
+        let compact = dir.join(COMPACT);
+        assert_eq!(Graphics::read(&path), Graphics::Queue);
+        assert!(!Graphics::Queue.arguments().unwrap().contains("msaa"));
+        toggle_graphics(&compact).unwrap();
+        assert_eq!(Graphics::read(&path), Graphics::Compact);
+        assert!(
+            Graphics::Compact
+                .arguments()
+                .unwrap()
+                .contains("msaa-sample-count=2")
+        );
+        toggle_graphics(&path).unwrap();
+        assert!(Graphics::read(&path).arguments().is_none());
+        toggle_graphics(&path).unwrap();
+        toggle_graphics(&compact).unwrap();
+        assert_eq!(Graphics::read(&path), Graphics::Queue);
+        std::fs::write(&compact, b"foreign").unwrap();
+        assert_eq!(Graphics::read(&path), Graphics::Queue);
+        assert!(toggle_graphics(&compact).is_err());
+        let mut menu = vec![super::Choice::heading("Modo Jogo", "")];
+        assert_eq!(super::graphics_choices(&mut menu, &path), [Some(2), None]);
+        assert_eq!(menu.len(), 3);
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(super::graphics_choices(&mut menu, &path), [None, None]);
+        assert_eq!(Graphics::read(&path), Graphics::System);
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(std::fs::read(&compact).unwrap(), b"foreign");
+        std::fs::remove_file(compact).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn graphics_experiment_stays_on_validated_runtime_branch() {

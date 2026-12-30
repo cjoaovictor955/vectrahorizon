@@ -8,6 +8,7 @@ use webview2_com::{
 };
 use windows::{
     Win32::{
+        Foundation::RECT,
         System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET},
         UI::Shell::SHCreateMemStream,
     },
@@ -16,7 +17,7 @@ use windows::{
 use wry::WebViewExtWindows;
 
 unsafe extern "C" {
-    fn vh_crop(input: *mut c_void, out: *mut c_void, test: i32) -> i32;
+    fn vh_crop(input: *mut c_void, out: *mut c_void, test: i32, viewport: *const RECT) -> i32;
 }
 const FAILED: &str = "A captura não ficou disponível. Espere o site carregar e tente de novo.";
 const MAX: usize = 64 << 20;
@@ -24,6 +25,8 @@ const MAX: usize = 64 << 20;
 pub(super) struct Reply {
     tab: u64,
     url: String,
+    navigation: u32,
+    viewport: RECT,
     frame: Option<Vec<u8>>,
 }
 
@@ -87,19 +90,41 @@ pub(super) fn capture(b: &Browser, done: impl FnOnce(Option<Vec<u8>>) + 'static)
     }
     Ok(())
 }
-fn region(bytes: Vec<u8>, test: i32) -> Result<Option<Vec<u8>>> {
-    if bytes.len() > MAX || dimensions(&bytes).is_none() {
+fn viewport(b: &Browser) -> Result<RECT> {
+    let rect = b.current().view.as_ref().ok_or(FAILED)?.bounds()?;
+    let pos = rect.position.to_physical::<i32>(1.);
+    let size = rect.size.to_physical::<u32>(1.);
+    Ok(RECT {
+        left: pos.x,
+        top: pos.y,
+        right: pos.x.checked_add(size.width.try_into()?).ok_or(FAILED)?,
+        bottom: pos.y.checked_add(size.height.try_into()?).ok_or(FAILED)?,
+    })
+}
+
+fn crop_input(bytes: &[u8]) -> Result<IStream> {
+    if bytes.len() > MAX || dimensions(bytes).is_none() {
         return Err(FAILED.into());
     }
-    // SAFETY: both IStreams are live on this STA. Native code borrows them only
+    // SAFETY: the bounded slice fits in ULONG and SHCreateMemStream copies its contents.
+    unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(|| FAILED.into())
+}
+
+fn region(bytes: impl AsRef<[u8]>, test: i32, viewport: RECT) -> Result<Option<Vec<u8>>> {
+    let input = crop_input(bytes.as_ref())?;
+    // Keep only the stream while the user selects a region, without a second full PNG.
+    drop(bytes);
+    // SAFETY: both IStreams are live on this STA. Native code borrows them and the client rectangle only
     // until its modal crop dialog closes and returns a checked status.
     unsafe {
-        let input = SHCreateMemStream(Some(&bytes)).ok_or(FAILED)?;
         let output = SHCreateMemStream(None).ok_or(FAILED)?;
-        match vh_crop(input.as_raw(), output.as_raw(), test) {
+        match vh_crop(input.as_raw(), output.as_raw(), test, &viewport) {
             0 => Ok(None),
-            1 => Ok(Some(png(&output)?)),
-            2 => Ok(Some(bytes)), // full frame, already PNG
+            1 => {
+                drop(input);
+                Ok(Some(png(&output)?))
+            }
+            2 => Ok(Some(png(&input)?)), // original PNG, without re-encoding
             -2 => Err("A janela mudou de tamanho. Tente capturar novamente.".into()),
             -4 | -5 => Err("Não foi possível recortar a região selecionada.".into()),
             -8 => Err("Não foi possível converter o recorte em PNG.".into()),
@@ -153,8 +178,16 @@ pub(super) fn show(b: &mut Browser) -> Result<()> {
     }
     let tab = b.current().id;
     let url = b.current().url.clone();
+    let navigation = b.current().page.navigation_count();
+    let viewport = viewport(b)?;
     capture(b, move |frame| {
-        post(Msg::Snapshot(Box::new(Reply { tab, url, frame })))
+        post(Msg::Snapshot(Box::new(Reply {
+            tab,
+            url,
+            frame,
+            navigation,
+            viewport,
+        })))
     })?;
     b.capturing = Some(tab);
     Ok(())
@@ -168,11 +201,15 @@ impl Reply {
         if !usable(b)
             || b.current().id != self.tab
             || b.current().url != self.url
+            || b.current().page.navigation_count() != self.navigation
             || b.shell.state() != 0
         {
             return Ok(());
         }
-        let Some(data) = region(self.frame.ok_or(FAILED)?, 0)? else {
+        if viewport(b)? != self.viewport {
+            return Err("A área do site mudou. Tente capturar novamente.".into());
+        }
+        let Some(data) = region(self.frame.ok_or(FAILED)?, 0, self.viewport)? else {
             return Ok(());
         };
         let name = format!(
@@ -191,11 +228,16 @@ impl Reply {
     }
 }
 #[cfg(feature = "dev-mcp")]
-pub(super) fn verify(bytes: &[u8], root: &Path) -> Result<bool> {
+pub(super) fn verify(b: &Browser, bytes: &[u8], root: &Path) -> Result<bool> {
+    let area = viewport(b)?;
+    let (w, h) = dimensions(bytes).ok_or(FAILED)?;
+    println!(
+        "Captura local {w} × {h}, controlador {area:?}, janela {:?}",
+        b.window.inner_size()
+    );
     let file = root.join("captura-teste.png");
-    let small = region(bytes.to_vec(), 1)?.ok_or("Seleção cancelada ao simular recorte.")?;
-    if region(bytes.to_vec(), 2)?.as_deref() != Some(bytes) || region(bytes.to_vec(), 3)?.is_some()
-    {
+    let small = region(bytes, 1, area)?.ok_or("Seleção cancelada ao simular recorte.")?;
+    if region(bytes, 2, area)?.as_deref() != Some(bytes) || region(bytes, 3, area)?.is_some() {
         return Ok(false);
     }
     save(&file, &small)?;
@@ -206,6 +248,16 @@ pub(super) fn verify(bytes: &[u8], root: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crop_stream_preserves_original_bytes_independently_of_the_source() -> Result<()> {
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x20\0\0\0\x18";
+        let mut source = header.to_vec();
+        let stream = crop_input(&source)?;
+        source.fill(0);
+        assert_eq!(png(&stream)?, header);
+        Ok(())
+    }
+
     #[test]
     fn reject_truncated_or_excessive_png() {
         assert_eq!(dimensions(b"PNG"), None);

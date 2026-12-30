@@ -35,7 +35,7 @@ fn group_id(tab: &Tab) -> Option<u8> {
     tab.group.as_ref().map(|g| g.id)
 }
 
-fn block(tabs: &[Tab], at: usize) -> Range<usize> {
+pub(super) fn block(tabs: &[Tab], at: usize) -> Range<usize> {
     let mut range = at..at + 1;
     let Some(group) = group_id(&tabs[at]) else {
         return range;
@@ -75,7 +75,6 @@ fn toggle(tabs: &mut [Tab], at: usize) {
 // moved range. Slice rotations use no temporary heap allocation.
 fn relocate(tabs: &mut [Tab], active: &mut usize, range: Range<usize>, gap: usize) -> usize {
     let len = range.len();
-    let current = tabs[*active].id;
     let start = if gap < range.start {
         tabs[gap..range.end].rotate_right(len);
         gap
@@ -85,10 +84,15 @@ fn relocate(tabs: &mut [Tab], active: &mut usize, range: Range<usize>, gap: usiz
     } else {
         return range.start;
     };
-    *active = tabs
-        .iter()
-        .position(|t| t.id == current)
-        .expect("rotation preserves IDs");
+    // The moved owners keep their offsets. Only the tabs they crossed shift
+    // in the opposite direction, by exactly the size of the block.
+    if range.contains(active) {
+        *active = start + (*active - range.start);
+    } else if (gap..range.start).contains(active) {
+        *active += len;
+    } else if (range.end..gap).contains(active) {
+        *active -= len;
+    }
     start
 }
 
@@ -125,12 +129,11 @@ fn transfer(tabs: &mut [Tab], active: &mut usize, i: usize, j: usize, op: i32) {
     if tabs[i].pinned != tabs[j].pinned {
         return;
     }
-    let target = block(tabs, j);
     let gap = match op {
         2 => j,
         3 => j + 1,
-        4 | 6 | 9 => target.end,
-        5 | 7 => target.start,
+        4 | 6 | 9 => block(tabs, j).end,
+        5 | 7 => block(tabs, j).start,
         _ => return,
     };
     if matches!(op, 5 | 6) {
@@ -192,10 +195,10 @@ fn step(tabs: &mut [Tab], active: &mut usize, i: usize, right: bool) {
     if j >= tabs.len() || tabs[i].pinned != tabs[j].pinned {
         return;
     }
-    let neighbour = block(tabs, j);
     let gap = if group_id(&tabs[i]) == group_id(&tabs[j]) {
         if right { j + 1 } else { j }
     } else {
+        let neighbour = block(tabs, j);
         tabs[i].group = None;
         if right {
             neighbour.end
@@ -204,6 +207,26 @@ fn step(tabs: &mut [Tab], active: &mut usize, i: usize, right: bool) {
         }
     };
     relocate(tabs, active, i..i + 1, gap);
+}
+
+// Context menu results shared with popup::groupFirst / groupLast in native/menu.hpp.
+const GROUP_FIRST: i32 = 5400;
+const GROUP_LAST: i32 = 5401;
+
+fn move_group(tabs: &mut [Tab], active: &mut usize, i: usize, action: i32) -> bool {
+    if tabs[i].group.is_none() {
+        return false;
+    }
+    let span = block(tabs, i);
+    let gap = match action {
+        81 if span.start > 0 && !tabs[span.start - 1].pinned => block(tabs, span.start - 1).start,
+        82 if span.end < tabs.len() => block(tabs, span.end).end,
+        GROUP_FIRST => tabs.partition_point(|t| t.pinned),
+        GROUP_LAST => tabs.len(),
+        _ => return false,
+    };
+    let previous = span.start;
+    relocate(tabs, active, span, gap) != previous
 }
 
 impl Tab {
@@ -241,8 +264,9 @@ impl Tab {
             .filter(|url| crate::google::check(url).is_ok())
     }
 
-    pub(super) fn can_duplicate(&self) -> bool {
-        self.reader.is_none() && self.can_save_link()
+    pub(super) fn link_actions(&self) -> (bool, bool) {
+        let save = self.can_save_link();
+        (save, save && self.reader.is_none())
     }
 
     fn duplicate_target(&self) -> Option<url::Url> {
@@ -335,6 +359,10 @@ impl Browser {
                 let last = self.append_tab(false)?;
                 self.tabs[last].group = self.tabs[i].group.clone();
                 self.tabs[last].muted = self.tabs[i].muted;
+                self.tabs[last]
+                    .page
+                    .visual
+                    .set(self.tabs[i].page.visual.get());
                 self.tabs[last].queued = Some(target);
                 self.tabs[last].restore_full =
                     self.tabs[i].queued.is_none() || self.tabs[i].restore_full;
@@ -404,16 +432,10 @@ impl Browser {
                 assign(&mut self.tabs, range, None);
             }
             75 => toggle(&mut self.tabs, i),
-            81 | 82 if self.tabs[i].group.is_some() => {
-                let span = block(&self.tabs, i);
-                let gap = if action == 81 && span.start > 0 && !self.tabs[span.start - 1].pinned {
-                    block(&self.tabs, span.start - 1).start
-                } else if action == 82 && span.end < self.tabs.len() {
-                    block(&self.tabs, span.end).end
-                } else {
+            81 | 82 | GROUP_FIRST | GROUP_LAST => {
+                if !move_group(&mut self.tabs, &mut self.active, i, action) {
                     return Ok(());
-                };
-                relocate(&mut self.tabs, &mut self.active, span, gap);
+                }
             }
             76 | 77 => {
                 let group = self.tabs[i].group.clone();
@@ -453,6 +475,104 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_block_move_preserves_the_selected_owner_and_relative_order() {
+        let mut tabs: Vec<_> = (1..=7).map(|id| Tab::new(id, 0, false)).collect();
+        for first in 0..tabs.len() {
+            for end in first + 1..=tabs.len() {
+                for gap in 0..=tabs.len() {
+                    for selected in 0..tabs.len() {
+                        let mut expected: Vec<_> = tabs.iter().map(|t| t.id).collect();
+                        let current = expected[selected];
+                        let moved: Vec<_> = expected.drain(first..end).collect();
+                        // Count only the owners preceding the gap that stayed in place.
+                        let start = (0..gap).filter(|i| !(first..end).contains(i)).count();
+                        expected.splice(start..start, moved);
+
+                        let mut active = selected;
+                        let at = relocate(&mut tabs, &mut active, first..end, gap);
+                        assert_eq!((at, tabs[active].id), (start, current));
+                        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stepping_a_group_skips_one_neighbour_without_crossing_pins() -> Result<()> {
+        let mut tabs: Vec<_> = (1..=6).map(|id| Tab::new(id, 0, false)).collect();
+        tabs[0].pinned = true;
+        assign(&mut tabs, 1..3, Some(Group::new(1, "Aulas", 1, true)?));
+        assign(&mut tabs, 3..5, Some(Group::new(2, "Pesquisa", 2, false)?));
+        let mut active = 0;
+        assert!(move_group(&mut tabs, &mut active, 4, 81));
+        assert_eq!(
+            tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 4, 5, 2, 3, 6]
+        );
+        assert!(!move_group(&mut tabs, &mut active, 1, 81));
+        assert!(move_group(&mut tabs, &mut active, 1, 82));
+        assert_eq!(
+            tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(active, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_collapsed_group_to_either_edge_keeps_pins_and_selection() -> Result<()> {
+        let mut tabs: Vec<_> = (1..=8).map(|id| Tab::new(id, 0, false)).collect();
+        tabs[0].pinned = true;
+        tabs[1].pinned = true;
+        let group = Group::new(1, "Pesquisa", 3, true)?;
+        assign(&mut tabs, 3..6, Some(group.clone()));
+        assign(&mut tabs, 6..8, Some(Group::new(2, "Aulas", 0, false)?));
+        let mut active = 4;
+        assert!(move_group(&mut tabs, &mut active, 4, GROUP_FIRST));
+        assert_eq!(
+            tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 2, 4, 5, 6, 3, 7, 8]
+        );
+        assert_eq!((active, tabs[active].id), (3, 5));
+        assert!(!move_group(&mut tabs, &mut active, 2, GROUP_FIRST));
+        active = 6;
+        assert!(move_group(&mut tabs, &mut active, 2, GROUP_LAST));
+        assert_eq!(
+            tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 2, 3, 7, 8, 4, 5, 6]
+        );
+        assert_eq!((active, tabs[active].id), (3, 7));
+        assert_eq!(block(&tabs, 4), 3..5);
+        assert!(
+            tabs[5..]
+                .iter()
+                .all(|t| Rc::ptr_eq(t.group.as_ref().unwrap(), &group))
+        );
+        assert!(!move_group(&mut tabs, &mut active, 7, GROUP_LAST));
+        assert!(!move_group(&mut tabs, &mut active, 0, GROUP_LAST));
+        assert!(!move_group(&mut tabs, &mut active, 2, GROUP_FIRST));
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_and_drag_keep_the_same_group_at_the_tab_limit() -> Result<()> {
+        let mut tabs: Vec<_> = (1..=128).map(|id| Tab::new(id, 0, false)).collect();
+        let group = Group::new(1, "Equipe", 3, false)?;
+        assign(&mut tabs, 0..128, Some(group.clone()));
+        let mut active = 127;
+        step(&mut tabs, &mut active, 127, false);
+        assert_eq!((active, tabs[active].id, tabs[127].id), (126, 128, 127));
+        transfer(&mut tabs, &mut active, 127, 126, 2);
+        assert_eq!((active, tabs[active].id, tabs[126].id), (127, 128, 127));
+        assert!(
+            tabs.iter()
+                .all(|t| t.group.as_ref().is_some_and(|g| Rc::ptr_eq(g, &group)))
+        );
+        Ok(())
+    }
+
     #[test]
     fn pin_detaches_from_middle_and_preserves_active_and_group_order() -> Result<()> {
         let mut tabs: Vec<_> = (1..=6).map(|id| Tab::new(id, 0, id == 6)).collect();
@@ -504,7 +624,7 @@ mod tests {
         t.queued = Some(url::Url::parse("https://example.org/one").unwrap());
         assert_eq!(t.duplicate_target().unwrap().path(), "/one");
         t.reader = Some(Box::default());
-        assert!(!t.can_duplicate());
+        assert!(!t.link_actions().1);
         t.reader = None;
         t.private = true;
         assert!(t.duplicate_target().is_none());

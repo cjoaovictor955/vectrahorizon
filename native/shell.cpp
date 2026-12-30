@@ -160,6 +160,7 @@ enum Action
     CheckUpdate = 105,
     VectraSecurity = 106,
     HomeTabs, // Separate focus and repaint target for the home shortcut.
+    SiteAppearance = 108,
     GroupHeader = 700,
     SelectTab = 1000,
     CloseTab = 2000,
@@ -250,6 +251,8 @@ constexpr UINT_PTR sheetTimer = 0x5649;
 constexpr UINT_PTR hoverTimer = 0x564a;
 constexpr UINT_PTR dragTimer = 0x564b;
 constexpr UINT_PTR pairTimer = 0x564c;
+constexpr UINT_PTR introTimer = 0x564d;
+constexpr LONG stripSlice = 448;
 
 bool motionAllowed() noexcept
 {
@@ -306,7 +309,7 @@ struct Shell
     };
     std::unique_ptr<Projection> groups;
     int pinCount{};
-    bool orderDirty{}, stripChanged{}, toolsChanged{}, linkOver{};
+    bool orderDirty{}, stripChanged{}, toolsChanged{}, linkOver{}, appendOnly{};
     void project();
     int slots() const
     {
@@ -364,10 +367,17 @@ struct Shell
         bool running{}, enabled{}, requested{true};
         bool pending{}, moving{};
         int previous{-1}, removed{-1}, opening{-1};
-        Span gap;
+        Span gap, stationary;
         float oldEnd{}, accentFrom{}, left{}, right{};
         unsigned duration{120};
     } tabMotion;
+    struct
+    {
+        ULONGLONG start{};
+        unsigned duration{};
+        float progress{1.f};
+        bool pending{true};
+    } intro;
 #ifdef VH_DEV
     double readerPixels{};
     bool testMotion{};
@@ -574,11 +584,71 @@ struct Shell
                     return &hit;
         return nullptr;
     }
+    bool introAllowed() const
+    {
+        BOOL enabled{};
+        return tabMotion.enabled && SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) &&
+               enabled;
+    }
+    void beginIntro(ULONGLONG now, bool animate)
+    {
+        if (!intro.pending)
+            return;
+        intro.pending = false;
+        if (animate && lastLayout == Layout::Start && !page && SetTimer(panel, introTimer, 15, nullptr))
+        {
+            intro.start = now;
+            intro.duration = custom::duration(190);
+            intro.progress = 0.f;
+        }
+    }
+    float brandY() const
+    {
+        return y - (h < 650 ? 48.f : 62.f);
+    }
+    void invalidateIntro() const
+    {
+        // Cover the mark, both text runs and version throughout their rise.
+        const float mid = w * .5f, title = brandY();
+        RECT band{px(mid - 258), px(title - 35), px(mid + 226), px(title + 42)};
+        InvalidateRect(panel, &band, FALSE);
+    }
+    void stopIntro()
+    {
+        if (intro.duration)
+        {
+            KillTimer(panel, introTimer);
+            intro.duration = 0;
+            intro.progress = 1.f;
+            if (lastLayout == Layout::Start)
+                invalidateIntro();
+        }
+    }
+    void advanceIntro(ULONGLONG now)
+    {
+        if (!intro.duration)
+            return;
+        const auto elapsed = now - intro.start;
+        if (elapsed >= intro.duration || lastLayout != Layout::Start || page)
+            return stopIntro();
+        intro.progress = vh_ease(elapsed, intro.duration);
+        invalidateIntro();
+    }
     void invalidateAccent() const
     {
         if (tabMotion.moving)
         {
             RECT dirty{px(tabMotion.left), 0, px(tabMotion.right), px(43)};
+            if (tabMotion.stationary.width)
+            {
+                // The indicator travels under the intervening titles. Keep
+                // the same outer bounds (and GDI+ slice origins) throughout.
+                const auto &middle = tabMotion.stationary;
+                const RECT left{dirty.left, 0, px(middle.x), dirty.bottom};
+                const RECT right{px(middle.end()), 0, dirty.right, dirty.bottom};
+                if (InvalidateRect(panel, &left, FALSE) && InvalidateRect(panel, &right, FALSE))
+                    dirty.top = px(37);
+            }
             InvalidateRect(panel, &dirty, FALSE);
             return;
         }
@@ -684,6 +754,10 @@ struct Shell
             m.left = std::min(m.left, m.accentFrom - 58);
             m.right = std::max(m.right, m.accentFrom + 58);
         }
+        m.stationary = {};
+        const auto [first, lastIndex] = std::minmax(active, m.previous);
+        bool fixed = m.removed < 0 && m.opening < 0 && !drag.id && !landing.id &&
+                     first >= layout.first && lastIndex < layout.first + layout.shown;
         float edge = 47;
         for (int slot = 0; slot < layout.shown; ++slot)
         {
@@ -691,6 +765,9 @@ struct Shell
             auto &from = tabs[i].origin;
             const float target = layout.left(i);
             const float pitch = layout.span(i);
+            // Compare before clamping: (x + width) - x can differ from
+            // width even for a stationary tab in a fractional layout.
+            fixed &= from.x == target && from.width == pitch;
             if (!from.width)
                 from = {i == m.opening ? m.oldEnd : edge, 0};
             const float last = std::clamp(from.end(), edge, m.oldEnd);
@@ -702,6 +779,22 @@ struct Shell
                 m.left = std::min(m.left, std::min(target, from.x) - 3);
                 m.right = std::max(m.right, std::max(target + pitch, last) + 3);
             }
+        }
+        if (fixed && lastIndex - first < 6 && scale == 1.f && m.accentFrom > 0)
+        {
+            // Only the selection and the travelling indicator change. Keep
+            // the original slice origins for scaled GDI+ antialiasing.
+            m.left = std::min(m.accentFrom - 58, layout.left(first) - 3);
+            m.right = std::max(m.accentFrom + 58, layout.left(lastIndex + 1) + 3);
+        }
+        // Each end keeps a neighbour and a padded edge. At six slots
+        // apart there is at least one whole title left to skip.
+        else if (fixed && lastIndex - first >= 6)
+        {
+            // Include both neighbouring tabs: the divider can change and
+            // close glyphs can round differently at fractional DPI.
+            const float begin = layout.left(first + 2);
+            m.stationary = {begin, layout.left(lastIndex - 1) - begin};
         }
         m.left = std::max(42.f, m.left);
         startAccent(GetTickCount64(), true);
@@ -784,6 +877,8 @@ struct Shell
     void refreshMotion()
     {
         tabMotion.enabled = tabMotion.requested && custom::current.motion > 0 && motionAllowed();
+        if (intro.duration && !introAllowed())
+            stopIntro();
         if (!tabMotion.enabled)
         {
             stopHover();
@@ -905,6 +1000,25 @@ struct Shell
         SetFocus(edit);
         SendMessage(edit, EM_SETSEL, 0, -1);
     }
+    RECT tabDamage() const
+    {
+        // With all tabs still at their preferred width, appending after the
+        // active tab only moves the plus button and changes the last two
+        // tabs. Include the divider just before the old selection.
+        const LONG left = px(42);
+        if (appendOnly && active > 0 && active == int(tabs.size()) - 1 && !groups && !pinCount)
+        {
+            const auto strip = stripLayout();
+            if (strip.shown == slots() && strip.width == float(custom::current.width))
+            {
+                // Keep paintStrip's slice origins. GDI+ can round translated
+                // paths differently at fractional scale.
+                const LONG offset = px(strip.left(active - 1) - 4) - left;
+                return {left + offset / stripSlice * stripSlice, 0, px(strip.end() + 35), px(43)};
+            }
+        }
+        return {left, 0, px(dnsLeft()), px(43)};
+    }
     bool layout(int previousTab = -1, bool tabsOnly = false)
     {
         RECT rect{};
@@ -952,7 +1066,7 @@ struct Shell
             {
                 // Include the new-tab button and overflow count. The logo and
                 // stationary tools have their own hover/notification damage.
-                RECT strip{px(42), 0, px(dnsLeft()), px(43)};
+                const RECT strip = tabDamage();
                 InvalidateRect(panel, &strip, FALSE);
             }
             else
@@ -1015,7 +1129,7 @@ struct Shell
                 scene.draw();
         }
     }
-    void paint(Canvas &c, bool drawHome)
+    void paint(Canvas &c, bool drawHome, HDC stripTarget = nullptr)
     {
         using namespace art;
         hits.clear();
@@ -1137,6 +1251,14 @@ struct Shell
             hits.push_back({tx, 4, tw - 4, 35, SelectTab + i});
             if (!current && !c.visible(tx, 3, tw, 37))
                 continue;
+            // The reusable DIB has a rectangular clip. Consult the actual
+            // target as well so coalesced hover or favicon damage still wins.
+            if (stripTarget && !current && !(tab.flags & (gameTab | splitTab)))
+            {
+                const RECT body{px(tx - 2), 0, px(tx + tw + 2), px(37)};
+                if (!RectVisible(stripTarget, &body))
+                    continue;
+            }
             const bool opening = m.moving && i == m.opening;
             const float weight = current           ? (i == m.previous ? 1.f : .35f + .65f * u)
                                  : i == m.previous ? 1.f - u
@@ -1495,8 +1617,8 @@ void Shell::startPage(Canvas &c, bool draw)
     using namespace art;
     const float mid = w * .5f;
     const bool compact = h < 650;
-    const float titleY = y - (compact ? 48.f : 62.f);
     const bool special = privacy() || reader();
+    const float titleY = brandY() + (special ? 0.f : 8.f * (1.f - intro.progress));
     if (draw && special)
     {
         const bool secret = privacy();
@@ -1561,7 +1683,7 @@ void Shell::startPage(Canvas &c, bool draw)
         if (draw)
         {
             const float size = compact ? 34.f : 43.f;
-            c.brand(mid - 37, titleY, size);
+            c.brand(mid - 37, titleY, size, intro.progress);
             const float tag = mid + size * 4.f - 18;
             c.box(tag, titleY - 11, 64, 23, 9, 0xe5111d33, 0x604f7196);
             c.label(VH_LABEL, tag, titleY - 12, 64, 24, 12, custom::highlight(custom::current.accent), true);
@@ -1778,7 +1900,7 @@ bool repeated(LPARAM keyData) noexcept
 // differently even with a whole-pixel offset. Cut in the gap above search.
 LONG homeRows()
 {
-    const LONG logo = ui.px(std::max(160.f, ui.y - (ui.h < 650 ? 48 : 62) + 35));
+    const LONG logo = ui.px(std::max(160.f, ui.brandY() + 35));
     // Fit the controls in two passes when possible, avoiding a short extra
     // pass through the mountains just to make room for the footer.
     const LONG controls = (ui.px(ui.y + 211) + 1) / 2;
@@ -1858,7 +1980,6 @@ bool paintSeparateTargets(HDC dc, const RECT &area)
 
 // Bound transient DIB memory independently of window width. A small overlap
 // keeps GDI+ path antialiasing outside the copied edges of each slice.
-constexpr LONG stripSlice = 448;
 bool paintStrip(HDC dc, const RECT &area)
 {
     constexpr LONG pad = 4;
@@ -1876,7 +1997,7 @@ bool paintStrip(HDC dc, const RECT &area)
             // The final copy can be much narrower than the reusable DIB.
             // Cull labels and paths past its padded edge as well.
             canvas.clip.Width = std::min(canvas.clip.Width, float(part.right - x + 2 * pad) / ui.scale);
-            ui.paint(canvas, false);
+            ui.paint(canvas, false, ui.tabMotion.moving && ui.tabMotion.stationary.width ? dc : nullptr);
         }
         if (!BitBlt(dc, x, area.top, std::min(stripSlice, area.right - x), height, frame.dc, pad, 0, SRCCOPY))
             return false;
@@ -1898,6 +2019,11 @@ LRESULT CALLBACK panel_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
                 vh_action(DismissSheet);
             break;
         case WM_TIMER:
+            if (win == ui.panel && wp == introTimer)
+            {
+                ui.advanceIntro(GetTickCount64());
+                return 0;
+            }
             if (win == ui.panel && wp == custom::minute)
             {
                 custom::clockTimer(win,false);
@@ -1939,6 +2065,7 @@ LRESULT CALLBACK panel_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
                 ui.stopReveal();
             else
             {
+                ui.stopIntro();
                 ui.stopHover();
                 ui.stopAccent();
                 ui.endDrag(false);
@@ -1974,6 +2101,14 @@ LRESULT CALLBACK panel_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
                 }
                 return 0;
             }
+#ifndef VH_DEV
+            // Consume once on the first visible frame, even when restoring a site.
+            if (ui.intro.pending && IsWindowVisible(ui.root))
+            {
+                const bool foreground = GetForegroundWindow() == ui.root && !IsIconic(ui.root);
+                ui.beginIntro(GetTickCount64(), foreground && ui.introAllowed());
+            }
+#endif
             if (ui.home && ui.page != 3 && !ui.locked && !ui.interrupted() && ui.w > 0 && ui.h > 0 &&
                 (paintSeparateTargets(dc, r) || (r.bottom - r.top > homeRows() && paintHomeBands(dc, r))))
             {
@@ -2266,6 +2401,7 @@ LRESULT CALLBACK root_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
     if ((msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) || msg == WM_SIZE || msg == WM_DPICHANGED ||
         (msg == WM_SHOWWINDOW && !wp))
     {
+        ui.stopIntro();
         ui.stopHover();
         ui.stopAccent();
     }
@@ -2344,6 +2480,7 @@ extern "C" int vh_swap_tabs(int a, int b) noexcept
 {
     if (a < 0 || b < 0 || a >= int(ui.tabs.size()) || b >= int(ui.tabs.size()))
         return 0;
+    ui.appendOnly = false;
     if (!ui.orderDirty)
         ui.resetTargets();
     ui.stopAccent();
@@ -2645,6 +2782,9 @@ extern "C" int vh_tab_count(int count, int removed) noexcept
         const int old = static_cast<int>(ui.tabs.size());
         if (removed < -1 || removed >= old || (removed >= 0 && count != old - 1))
             return 0;
+        ui.appendOnly = count == old + 1 && ui.active == old - 1 && ui.selection() &&
+                        !ui.groups && !ui.pinCount && !ui.orderDirty && !ui.stripChanged &&
+                        !ui.tabMotion.running && !ui.drag.id && !ui.landing.id;
         ui.stopLanding();
         if (ui.drag.id)
             ui.endDrag(false);
@@ -2671,6 +2811,8 @@ extern "C" int vh_tab(int index, const wchar_t *title, int flags, std::uint64_t 
     try
     {
         ui.stripChanged = true;
+        if (index != int(ui.tabs.size()) - 1)
+            ui.appendOnly = false;
         auto &tab = ui.tabs[index];
         if (title)
             tab.title = title;
@@ -2866,6 +3008,9 @@ extern "C" int vh_panel(int kind, const wchar_t *status, unsigned blocked, int p
         ui.blocked = blocked;
         ui.paused = paused != 0;
         ui.downloads = count;
+        // A download prompt can change compactMode during an animation.
+        if (ui.pending != (pending != 0))
+            ui.tabMotion.stationary = {};
         ui.pending = pending != 0;
         return 1;
     }
@@ -3110,6 +3255,7 @@ extern "C" int vh_show(int index, int home, int loading, int mode, int readable,
     ui.animateStrip();
     if (!ui.layout(previousTab, tabsOnly))
         return 0;
+    ui.appendOnly = false;
     ui.stripChanged = false;
     ui.toolsChanged = false;
     // A failed activation may leave the previous native frame on screen.

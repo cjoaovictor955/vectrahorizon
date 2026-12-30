@@ -13,6 +13,44 @@ constexpr float widthFor(int kind)
 }
 constexpr int canDuplicate = 1 << 18;
 constexpr int canSave = 1 << 22, canPair = 1 << 23;
+// Results returned directly to Browser::tab_action, outside the indexed menus.
+constexpr int groupFirst = 5400, groupLast = 5401;
+
+int tabNumber(std::wstring_view query) noexcept
+{
+    if (query.empty() || query.size() > 3 || query.front() == L'0')
+        return 0;
+    int number = 0;
+    for (const auto ch : query)
+    {
+        if (ch < L'0' || ch > L'9')
+            return 0;
+        number = number * 10 + (ch - L'0');
+    }
+    return number;
+}
+
+bool containsTerms(std::wstring_view title, std::wstring_view query) noexcept
+{
+    constexpr DWORD flags = FIND_FROMSTART | NORM_IGNORECASE | NORM_IGNORENONSPACE;
+    bool found = false;
+    while (!query.empty())
+    {
+        const auto term = query.substr(0, query.find(L' '));
+        if (!term.empty())
+        {
+            if (FindNLSStringEx(L"pt-BR", flags, title.data(), static_cast<int>(title.size()),
+                                term.data(), static_cast<int>(term.size()), nullptr, nullptr, nullptr, 0) < 0)
+                return false;
+            found = true;
+        }
+        query.remove_prefix(term.size());
+        if (!query.empty())
+            query.remove_prefix(1);
+    }
+    return found;
+}
+
 struct Row
 {
     MSAAMENUINFO name{};
@@ -30,17 +68,6 @@ struct Row
     {
         if (!action || title.empty() || prefix.empty())
             return false;
-        if (tab() && prefix.size() <= 3 && prefix.front() >= L'1' && prefix.front() <= L'9')
-        {
-            int number = 0;
-            for (const auto ch : prefix)
-            {
-                if (ch < L'0' || ch > L'9')
-                    return false;
-                number = number * 10 + (ch - L'0');
-            }
-            return number == action - SelectTab + 1;
-        }
         // Both the visible prefix (group or pin) and page title are searchable.
         auto starts = [&](const wchar_t *text) {
             const auto n = static_cast<int>(prefix.size());
@@ -73,6 +100,18 @@ Rows build(int kind, std::optional<bool> preference)
     auto add = [&](int id, std::wstring title, std::wstring hint = L"", bool divider = false,
                    bool checked = false, bool detail = false) {
         rows.push_back({{}, id, std::move(title), std::move(hint), {}, divider, checked, detail});
+    };
+    auto addGroupEdges = [&](int i) {
+        // A tab menu can be opened on any member, including the last one.
+        const auto &group = ui.tabs[i].group;
+        if (!group || i < ui.pinCount)
+            return;
+        const auto &first = ui.tabs[ui.pinCount].group;
+        const auto &last = ui.tabs.back().group;
+        if (!first || first->id != group->id)
+            add(groupFirst, L"Mover grupo para o início");
+        if (!last || last->id != group->id)
+            add(groupLast, L"Mover grupo para o fim");
     };
     if (kind == PowerMode)
     {
@@ -133,6 +172,7 @@ Rows build(int kind, std::optional<bool> preference)
             add(GroupLeft, L"Mover grupo à esquerda");
         if (i + ui.groups->counts[i] < int(ui.tabs.size()))
             add(GroupRight, L"Mover grupo à direita");
+        addGroupEdges(i);
         add(BreakGroup, L"Desagrupar sem fechar", L"", true);
     }
     else if (kind >= TabMenu && kind < TabMenu + int(ui.tabs.size()))
@@ -175,6 +215,7 @@ Rows build(int kind, std::optional<bool> preference)
             add(AddInGroup, L"Nova aba no grupo");
             if (!(tab.flags & 4) && !ui.privacy())
                 add(EditGroup, L"Editar nome e cor");
+            addGroupEdges(i);
             add(LeaveGroup, L"Remover aba do grupo");
             add(BreakGroup, L"Desagrupar sem fechar");
         }
@@ -191,9 +232,10 @@ Rows build(int kind, std::optional<bool> preference)
         const int begin = pinned ? 0 : ui.pinCount;
         const int end = pinned ? ui.pinCount : int(ui.tabs.size());
         if (i > begin)
-            add(MoveLeft, L"Mover à esquerda", L"", !rows.empty());
+            add(MoveLeft, L"Mover à esquerda", i == ui.active ? L"Ctrl+Shift+PgUp" : L"", !rows.empty());
         if (i + 1 < end)
-            add(MoveRight, L"Mover à direita", L"", i == begin && !rows.empty());
+            add(MoveRight, L"Mover à direita", i == ui.active ? L"Ctrl+Shift+PgDn" : L"",
+                i == begin && !rows.empty());
         if (i > begin + 1)
             add(MoveFirst, L"Mover para o início");
         if (i + 2 < end)
@@ -281,6 +323,7 @@ Rows build(int kind, std::optional<bool> preference)
             add(Extensions, L"Extensões");
         }
         add(Settings, L"Configurações", L"Ctrl+,", true);
+        add(SiteAppearance, L"Visual dos sites");
         if (document && !ui.reader())
             add(SiteControls, L"Dados e permissões do site");
         add(Downloads, L"Downloads", L"Ctrl+J");
@@ -394,6 +437,12 @@ void icon(Canvas &c, int action, float x, float y)
         c.dot(x - 3, y - 4, 2.6f, ink);
         c.dot(x + 3, y + 4, 2.6f, ink);
         break;
+    case SiteAppearance:
+        c.box(x - 8, y - 6, 16, 12, 2, surface, ink);
+        stroke(-7, -2, 7, -2);
+        c.box(x - 5.5f, y, 4, 4, 1, mint);
+        c.box(x + 1.5f, y, 4, 4, 1, lilac);
+        break;
     case PrivacyInfo: {
         art::Pen pen(art::Color(ink), 1.4f);
         c.g.DrawEllipse(&pen, x - 7, y - 7, 14.f, 14.f);
@@ -441,13 +490,17 @@ void icon(Canvas &c, int action, float x, float y)
         break;
     case GroupLeft:
     case GroupRight:
+    case groupFirst:
+    case groupLast:
     case MoveFirst:
     case MoveLast:
     case MoveLeft:
     case MoveRight: {
-        const float direction = action == MoveLeft || action == MoveFirst || action == GroupLeft ? -1.f : 1.f;
+        const bool left = action == MoveLeft || action == MoveFirst ||
+                          action == GroupLeft || action == groupFirst;
+        const float direction = left ? -1.f : 1.f;
         c.arrow(x, y, direction * .84f, ink);
-        if (action == MoveFirst || action == MoveLast)
+        if (action == MoveFirst || action == MoveLast || action == groupFirst || action == groupLast)
             stroke(8 * direction, -5, 8 * direction, 5);
         break;
     }
@@ -584,7 +637,8 @@ void draw(Canvas &c, const Row &row, float x, float y, float w, bool selected)
     const bool more = row.action == PowerMode;
     const bool shortcut = !row.detail && !row.tab() && row.action != FoldGroup &&
                           (row.hint.starts_with(L"Ctrl+") || row.hint == L"F9" || row.action == Organize);
-    const float key = row.hint.size() > 6 ? 90.f : row.hint.size() > 2 ? 57.f : 32.f;
+    const float key = row.action == MoveLeft || row.action == MoveRight ? 116.f
+                      : row.hint.size() > 6 ? 90.f : row.hint.size() > 2 ? 57.f : 32.f;
     const float space = row.action == ListTabs ? 99.f : row.detail || row.hint.empty() ? 0.f
                                                    : shortcut ? key + 9 : 124.f;
     c.label(row.title.c_str(), x + inset, y + (row.detail ? 3.f : -1.f), w - inset - 14 - space,
@@ -761,6 +815,16 @@ struct Popup
         // Cycle repeated initials. Even a unique match such as "Fechar aba"
         // must wait for explicit confirmation with Enter.
         const UINT count = static_cast<UINT>(rows.size());
+        const bool tabs = count && rows.front().tab();
+        // An absent number may be outside a scrolling preview, so never
+        // interpret it as a fragment of a different tab's title.
+        if (const int number = tabs ? tabNumber(prefix) : 0)
+        {
+            for (UINT i = 0; i < count; ++i)
+                if (rows[i].action == SelectTab + number - 1)
+                    return MAKELRESULT(i, MNC_SELECT);
+            return MNC_IGNORE;
+        }
         UINT first = count;
         bool next = false;
         for (UINT i = 0; i < count; ++i)
@@ -775,7 +839,16 @@ struct Popup
             info.fMask = MIIM_STATE;
             next = GetMenuItemInfo(handle, i, TRUE, &info) && (info.fState & MFS_HILITE);
         }
-        return first == count ? MNC_IGNORE : MAKELRESULT(first, MNC_SELECT);
+        if (first != count)
+            return MAKELRESULT(first, MNC_SELECT);
+        // Only fall back after checking every initial, title and group prefix.
+        if (tabs && prefix.size() > 1)
+        {
+            for (UINT i = 0; i < count; ++i)
+                if (containsTerms(rows[i].title, prefix))
+                    return MAKELRESULT(i, MNC_SELECT);
+        }
+        return MNC_IGNORE;
     }
 
     // Search only while this menu is tracking. No timers or heap allocations
@@ -804,9 +877,7 @@ struct Popup
             // A scrolling menu preview may start past both the first digit
             // and the first two digits. Keep a numeric prefix through the
             // third key instead of falling back to an unrelated single tab.
-            if (length <= 3 && typed[0] >= L'1' && typed[0] <= L'9' &&
-                std::all_of(typed.begin() + 1, typed.begin() + length,
-                            [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; }))
+            if (tabNumber({typed.data(), length}))
                 return MNC_IGNORE;
         }
         typed[0] = letter;

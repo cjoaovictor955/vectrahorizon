@@ -24,13 +24,24 @@ extern "C" int vh_test_work_filter() noexcept
                 return handled;
             const HWND field = GetDlgItem(win, work::Search);
             const HWND list = GetDlgItem(win, work::Links);
-            if (!field || !list || !SetWindowTextW(field, L"ausente") ||
+            const HWND queue = GetDlgItem(win, work::Queue);
+            if (!field || !list || !queue || !SetWindowTextW(field, L"ausente") || IsWindowEnabled(queue) ||
                 SendMessage(list, LB_GETCOUNT, 0, 0) != 0 || IsWindowEnabled(GetDlgItem(win, work::Open)))
                 return EndDialog(win, -1);
             SendMessage(field, WM_KEYDOWN, VK_ESCAPE, 0);
             if (GetWindowTextLengthW(field) || SendMessage(list, LB_GETCOUNT, 0, 0) != 3 ||
+                !SetWindowTextW(field, L"s") || SendMessage(list, LB_GETCOUNT, 0, 0) != 2 ||
+                SendMessage(list, LB_SETCURSEL, 1, 0) != 1)
+                return EndDialog(win, -1);
+            // Cancelling removal must leave the second filtered result selected.
+            SendMessage(win, WM_COMMAND, MAKEWPARAM(work::Remove, BN_CLICKED), 0);
+            if (IsWindowEnabled(list))
+                return EndDialog(win, -1);
+            SendMessage(win, WM_COMMAND, MAKEWPARAM(work::Back, BN_CLICKED), 0);
+            if (!IsWindowEnabled(list) || SendMessage(list, LB_GETCOUNT, 0, 0) != 2 ||
+                SendMessage(list, LB_GETCURSEL, 0, 0) != 1 ||
                 !SetWindowTextW(field, L"DOIS") || SendMessage(list, LB_GETCOUNT, 0, 0) != 1 ||
-                !IsWindowEnabled(GetDlgItem(win, work::Open)))
+                !IsWindowEnabled(GetDlgItem(win, work::Open)) || IsWindowEnabled(queue))
                 return EndDialog(win, -1);
             PostMessage(win, WM_CLOSE, 0, 0); // Cancel if the Open command stops being handled.
             SendMessage(win, WM_COMMAND, MAKEWPARAM(work::Open, BN_CLICKED), 0);
@@ -38,7 +49,29 @@ extern "C" int vh_test_work_filter() noexcept
         };
         const auto selected = DialogBoxParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(230), ui.root, run,
                                              reinterpret_cast<LPARAM>(&board));
-        return selected == 6 && result[0] == 0 && result[1] == 1;
+        if (selected != 6 || result[0] != 0 || result[1] != 1)
+            return false;
+        // A filtered batch carries original positions, including the queued
+        // match. Rust excludes already-open links before checking capacity.
+        work::Board batch;
+        batch.sections = board.sections;
+        batch.selection = result;
+        batch.name = name;
+        const auto queueMatches = [](HWND win, UINT msg, WPARAM wp, LPARAM lp) noexcept -> INT_PTR {
+            const auto handled = work::dialog(win, msg, wp, lp);
+            if (msg != WM_INITDIALOG)
+                return handled;
+            const HWND queue = GetDlgItem(win, work::Queue);
+            if (!SetDlgItemTextW(win, work::Search, L"s") || !IsWindowEnabled(queue) ||
+                !(GetWindowLongW(queue, GWL_STYLE) & WS_VISIBLE))
+                return EndDialog(win, -1);
+            PostMessage(win, WM_CLOSE, 0, 0);
+            SendMessage(win, WM_COMMAND, MAKEWPARAM(work::Queue, BN_CLICKED), 0);
+            return FALSE;
+        };
+        const auto queued = DialogBoxParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(230), ui.root,
+                                           queueMatches, reinterpret_cast<LPARAM>(&batch));
+        return queued == 5 && result[0] == 0 && batch.visibleMask[0] == 6 && batch.visibleMask[1] == 0;
     }
     catch (...)
     {
@@ -332,6 +365,8 @@ extern "C" int vh_test_close_hover(int prepare) noexcept
 // include hit testing and GDI completion, but not compositor presentation.
 extern "C" int vh_test_strip(int phase, double *times) noexcept
 {
+    if (phase == 0)
+        ui.stopAccent(); // Finish any preceding close before testing a settled append.
     // The first two start tabs share the same controls at every supported
     // width. Check the real damage before WM_PAINT consumes it. The third
     // tab can switch a narrow window to compact controls.
@@ -341,6 +376,10 @@ extern "C" int vh_test_strip(int phase, double *times) noexcept
         RECT bounds{};
         if (!GetUpdateRect(ui.panel, &bounds, FALSE) || bounds.left < ui.px(42) ||
             bounds.right > ui.px(ui.dnsLeft()))
+            return 0;
+        const auto strip = ui.stripLayout();
+        if (phase == 1 && strip.width == float(custom::current.width) &&
+            (bounds.right < ui.px(strip.end() + 30) || bounds.right > ui.px(strip.end() + 40)))
             return 0;
     }
     if (!times || !ui.home || ui.privacy() || ui.locked || ui.page || !UpdateWindow(ui.panel))
@@ -438,6 +477,57 @@ extern "C" int vh_test_drag() noexcept
     return ok && ui.hit(70, 20) == SelectTab;
 }
 
+// Use the idle test panel's update region, without changing its tabs.
+bool selectionDamage() noexcept
+{
+    try
+    {
+        decltype(ui) sample;
+        sample.root = ui.root;
+        sample.panel = ui.panel;
+        sample.tabs.resize(50);
+        sample.testMotion = sample.tabMotion.enabled = true;
+        const auto select = [&](float width, float scale, int target) {
+            sample.w = width;
+            sample.scale = scale;
+            sample.active = 0;
+            sample.hits.clear();
+            const auto layout = sample.stripLayout();
+            for (int i = 0; i < layout.shown; ++i)
+                sample.hits.push_back({layout.left(i), 4, layout.span(i) - 4, 35, SelectTab + i});
+            sample.rememberStrip(-1, -1);
+            sample.active = target;
+            sample.animateStrip();
+            const bool moving = sample.tabMotion.moving;
+            sample.stopAccent();
+            return moving;
+        };
+        // At 1366 DIP each visible slot spans 926/11 DIP. Rounding the
+        // intervening widths must not damage the other nine titles.
+        if (!select(1366, 1, 1))
+            return false;
+        const auto end = sample.stripLayout().left(2);
+        if (sample.tabMotion.right < end || sample.tabMotion.right > end + 4 ||
+            !UpdateWindow(ui.panel) || !select(1720, std::min(1.f, ui.w * ui.scale / 1720), 13))
+            return false;
+        const auto layout = sample.stripLayout();
+        const HRGN damage = CreateRectRgn(0, 0, 0, 0);
+        if (!damage)
+            return false;
+        const auto changed = [&](int i, int y) {
+            return PtInRegion(damage, sample.px(layout.left(i) + 20), sample.px(float(y)));
+        };
+        const bool ok = GetUpdateRgn(ui.panel, damage, FALSE) == COMPLEXREGION &&
+                        changed(0, 20) && changed(13, 20) && !changed(6, 20) && changed(6, 40);
+        DeleteObject(damage);
+        return UpdateWindow(ui.panel) && ok;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 // Advance a deterministic clock without activating the secondary window.
 // Exercise the real invalidation, WM_PAINT, timer cancellation and hit map.
 extern "C" int vh_test_motion(double *times, double *area) noexcept
@@ -449,6 +539,29 @@ extern "C" int vh_test_motion(double *times, double *area) noexcept
         !QueryPerformanceFrequency(&hz) || !UpdateWindow(ui.panel))
         return 0;
     const auto count = ui.hits.size();
+    // Drive the same timer path without waiting for foreground activation.
+    ui.intro = {};
+    ui.beginIntro(1000, false);
+    ui.beginIntro(1001, true);
+    if (ui.intro.duration || ui.intro.progress != 1.f)
+        return 0;
+    ui.intro = {};
+    ui.beginIntro(1000, true);
+    const auto duration = ui.intro.duration;
+    if (!duration || ui.intro.progress != 0.f)
+        return 0;
+    ui.advanceIntro(1000 + duration / 2);
+    RECT logo{};
+    if (ui.intro.progress <= 0 || ui.intro.progress >= 1 || !GetUpdateRect(ui.panel, &logo, FALSE) ||
+        logo.top <= ui.px(43) || logo.bottom >= ui.px(ui.y) || logo.right - logo.left >= client.right ||
+        !UpdateWindow(ui.panel) || ui.hits.size() != count)
+        return 0;
+    ui.advanceIntro(1000 + duration);
+    if (ui.intro.duration || ui.intro.progress != 1.f || !UpdateWindow(ui.panel))
+        return 0;
+    ui.advanceIntro(2000);
+    if (GetUpdateRect(ui.panel, nullptr, FALSE))
+        return 0;
     ui.startAccent(1000, false);
     if (ui.tabMotion.running || ui.tabMotion.progress != 1.f)
         return 0;
@@ -495,7 +608,8 @@ extern "C" int vh_test_motion(double *times, double *area) noexcept
         return 0;
     ui.startAccent(2000, true);
     ui.stopAccent();
-    return !ui.tabMotion.running && ui.tabMotion.progress == 1.f;
+    return !ui.tabMotion.running && ui.tabMotion.progress == 1.f && UpdateWindow(ui.panel) &&
+           selectionDamage();
 }
 
 // Measure the real WM_PAINT handler on the test window without cursor input.
@@ -727,11 +841,22 @@ bool drawMenuFrame(popup::Popup &menu, HDC dc, int width, int height)
                                              [](const auto &row) { return row.action == SiteControls; });
         if (!selects(L'n', Normal, false) || !selects(L'F', Favorites, true) ||
             !selects(L'f', Close, false) || (hasSiteData && !selects(L'D', SiteControls, true)) ||
-            !selects(L'd', Downloads, false))
+            !selects(L'd', Downloads, false) || !selects(L'v', SiteAppearance, false))
             return false;
     }
     if (menu.rows.front().tab())
     {
+        // Search the menu labels only, keeping prefix and number precedence.
+        popup::Popup sample({{{}, SelectTab + 10, L"Março  ·  Revisão de orçamento 10/12"},
+                             {{}, SelectTab + 11, L"Orçamento anual"},
+                             {{}, SelectTab + 12, L"Cafe\u0301 da manhã"}});
+        if (sample.selectMatch(L"orcamento  MARCO") != MAKELRESULT(0, MNC_SELECT) ||
+            sample.selectMatch(L"Orça") != MAKELRESULT(1, MNC_SELECT) ||
+            sample.selectMatch(L"12") != MAKELRESULT(1, MNC_SELECT) ||
+            sample.selectMatch(L"10") != MNC_IGNORE ||
+            sample.selectMatch(L"MANHA cafe") != MAKELRESULT(2, MNC_SELECT) ||
+            sample.selectMatch(L"anual marco") != MNC_IGNORE || sample.selectMatch(L"  ") != MNC_IGNORE)
+            return false;
         const auto key = [&](wchar_t ch) {
             return SendMessage(ui.root, WM_MENUCHAR, MAKEWPARAM(ch, MF_POPUP),
                                reinterpret_cast<LPARAM>(menu.handle));

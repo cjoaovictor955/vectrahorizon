@@ -21,11 +21,23 @@ fn path(b: &Browser) -> Result<PathBuf> {
         .join("favorites-v1.bin"))
 }
 
+const TITLE_LIMIT: usize = 100;
+
+fn title_char(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn title(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        .take(100)
+        .filter(|&c| title_char(c))
+        .take(TITLE_LIMIT)
         .collect()
+}
+
+fn valid_title(s: &str) -> bool {
+    s.chars()
+        .enumerate()
+        .all(|(i, c)| i < TITLE_LIMIT && title_char(c))
 }
 
 fn read(path: &Path) -> Result<Items> {
@@ -42,7 +54,7 @@ fn read(path: &Path) -> Result<Items> {
     if entries.len() > MAX
         || entries
             .iter()
-            .any(|(name, url)| title(name) != *name || address::dropped(url, false).is_none())
+            .any(|(name, url)| !valid_title(name) || address::dropped(url, false).is_none())
     {
         return Err("Não foi possível ler seus favoritos.".into());
     }
@@ -111,6 +123,19 @@ pub(super) fn add_tab(b: &mut Browser, i: usize) -> Result<()> {
     Ok(())
 }
 
+fn open_tab(tabs: &[crate::Tab], active: usize, url: &str) -> Option<usize> {
+    tabs.get(active)?.public_address()?;
+    // Selecting a queued or parked tab would start a navigation.
+    tabs.iter().enumerate().find_map(|(index, tab)| {
+        (index != active
+            && tab.queued.is_none()
+            && tab.parked.is_none()
+            && tab.public_address() == Some(url)
+            && tab.can_save_link())
+        .then_some(index)
+    })
+}
+
 pub(super) fn browse(b: &mut Browser) -> Result<()> {
     let file = path(b)?;
     let mut items = read(&file)?;
@@ -147,21 +172,34 @@ pub(super) fn browse(b: &mut Browser) -> Result<()> {
             Pick::Other(_) => return Ok(()),
         };
         let (name, url) = &items[i];
-        let action = choices(&[
-            Choice::heading(name, url),
-            Choice::new("Abrir nesta aba", ""),
-            Choice::new("Abrir em nova aba", ""),
-            Choice::new("Remover dos favoritos", "").divider(),
-            Choice::new("Voltar", ""),
-        ])?;
-        let target = address::dropped(url, false).ok_or("Endereço inválido.")?;
+        let existing = open_tab(&b.tabs, b.active, url);
+        let mut actions = Vec::with_capacity(6);
+        actions.push(Choice::heading(name, url));
+        actions.push(Choice::new("Abrir nesta aba", ""));
+        actions.push(Choice::new("Abrir em nova aba", ""));
+        if let Some(index) = existing {
+            actions.push(Choice::new(
+                "Ir para a aba aberta",
+                &format!("Aba {}", index + 1),
+            ));
+        }
+        actions.push(Choice::new("Remover dos favoritos", "").divider());
+        let remove = actions.len();
+        actions.push(Choice::new("Voltar", ""));
+        let action = choices(&actions)?;
+        if let (4, Some(index)) = (action, existing) {
+            return b.select(index);
+        }
         match action {
-            2 => {
+            2 | 3 => {
+                let target = address::dropped(url, false).ok_or("Endereço inválido.")?;
+                if action == 3 {
+                    return b.open_link(target, false);
+                }
                 crate::google::check(&target)?;
                 return b.open_destination(target);
             }
-            3 => return b.open_link(target, false),
-            4 => {
+            row if row == remove => {
                 if read(&file)? != items {
                     return Err("A lista mudou. Abra os favoritos novamente.".into());
                 }
@@ -209,6 +247,61 @@ pub(super) fn verify(b: &Browser) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_validation_matches_saved_unicode_and_rejects_truncation() {
+        let full = "🦀".repeat(100);
+        assert!(valid_title(&full));
+        for invalid in [format!("{full}a"), "a\u{2069}b".into(), "a\rb".into()] {
+            assert!(!valid_title(&invalid));
+            assert!(valid_title(&title(&invalid)));
+        }
+    }
+
+    #[test]
+    fn switching_requires_another_public_tab_with_the_exact_favorite() {
+        let url = "https://example.org/Guia?q=a#um";
+        let mut tabs = [crate::Tab::new(1, 0, false), crate::Tab::new(2, 0, false)];
+        for tab in &mut tabs {
+            tab.url = url.into();
+            tab.page.commit(url);
+        }
+        assert_eq!(open_tab(&tabs, 0, url), Some(1));
+        assert_eq!(open_tab(&tabs, 1, url), Some(0));
+        for different in ["/guia?q=a#um", "/Guia?q=b#um", "/Guia?q=a#dois"] {
+            tabs[1].url = format!("https://example.org{different}");
+            assert_eq!(open_tab(&tabs, 0, url), None);
+        }
+        tabs[1].url = url.into();
+        tabs[1].vpn = crate::vpn::Route::Warp;
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        assert_eq!(open_tab(&tabs, 1, url), None);
+        tabs[1].vpn = crate::vpn::Route::Direct;
+        tabs[1].private = true;
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        assert_eq!(open_tab(&tabs, 1, url), None);
+    }
+
+    #[test]
+    fn switching_never_starts_a_load_or_targets_an_unfinished_document() -> Result<()> {
+        let url = "https://example.org/";
+        let mut tabs = [crate::Tab::new(1, 0, false), crate::Tab::new(2, 0, false)];
+        tabs[1].url = url.into();
+        tabs[1].queued = Some(url::Url::parse(url)?);
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        tabs[1].parked = tabs[1].queued.take();
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        tabs[1].parked = None;
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        tabs[1].page.commit(url);
+        tabs[1].loading = true;
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        tabs[1].loading = false;
+        tabs[1].page.content_loading(true);
+        assert_eq!(open_tab(&tabs, 0, url), None);
+        Ok(())
+    }
+
     #[test]
     fn background_link_uses_queued_or_parked_url_and_filters_unsafe_state() -> Result<()> {
         let mut t = crate::Tab::new(1, 0, false);

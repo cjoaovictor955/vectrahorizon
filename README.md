@@ -1,16 +1,26 @@
 # VectraHorizon
 
-[**↓ Baixar para Windows x64 · 1.8.1 · 3,51 MB**](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.1/VectraHorizon-1.8.1-x64.msi) · [Verificar o instalador](https://cjoaovictor955.github.io/vectrahorizon-updates/verificar/) · [Site](https://cjoaovictor955.github.io/vectrahorizon-updates/)
+[**↓ Baixar para Windows x64 · 1.9.0 · 3,62 MB**](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.9.0/VectraHorizon-1.9.0-x64.msi) · [Verificar o instalador](https://cjoaovictor955.github.io/vectrahorizon-updates/verificar/) · [Site](https://cjoaovictor955.github.io/vectrahorizon-updates/)
 
 Criei o VectraHorizon para ter um navegador minimalista que consuma pouco no meu PC. A interface nativa usa Rust e C++. As abas em espera só carregam quando você as abre. Para sites completos, o navegador usa o Microsoft Edge WebView2. Em artigos compatíveis, o leitor em Rust mostra texto e links.
 
-A 1.8.1 amplia o reconhecimento de downloads disfarçados e evita reabrir links com parâmetros de autenticação conhecidos. A 1.8.0 inclui VectraFlux 3.0, ajustes no cache do AdBlock e busca em Trabalho. [Veja os testes de desenvolvimento com uma, quatro e dez abas](https://cjoaovictor955.github.io/vectrahorizon-updates/#memoria-180).
+A 1.9.0 permite mover grupos inteiros, abrir os resultados de uma busca em Trabalho e ajustar a leitura por aba.
+
+- Clique com o botão direito em uma aba para mover o grupo inteiro ao início ou ao fim. As abas fixadas ficam na frente.
+- Em Trabalho, use Ctrl+F e escolha **Abrir em espera**. Só entram os resultados que ainda faltam na janela. As páginas carregam quando você as seleciona.
+- Experimente **Modo Moderno · Leitura** para aumentar o texto e o espaçamento na aba atual.
+- Downloads distingue espera, finalização e arquivo salvo. O vídeo em janela respeita o intervalo de avanço ou retrocesso informado pelo controle de mídia.
+- O VectraFlux ajusta a retomada de abas suspensas e a meta de memória de páginas sem foco. O AdBlock grava o índice de filtros sem criar uma segunda cópia completa.
+- No menu da VectraVPN, a consulta à saída do WARP só fica disponível após verificar o proxy local. Se ele falhar, você pode tentar reconectar sem recarregar a página.
+- No **Modo Jogo**, a opção experimental **Reduzir suavização do WebGL** troca 4× por 2× quando o site usa a suavização padrão testada. Pode poupar memória de vídeo e deixar bordas serrilhadas. Só aparece com o compositor compatível na série 159.0.4402 do WebView2. Reinicie o navegador e os aplicativos de site ao mudar a opção. Ela vem desligada.
+
+A 1.8.0 inclui VectraFlux 3.0, ajustes no cache do AdBlock e busca em Trabalho. [Veja os testes de desenvolvimento com uma, quatro e dez abas](https://cjoaovictor955.github.io/vectrahorizon-updates/#memoria-180).
 
 ## O que você pode conferir
 
 - [Código do navegador](src/) e [interface nativa](native/). Veja como o [VectraFlux](src/policy.rs) decide suspender uma aba, como o [AdBlock](src/shields.rs) avalia pedidos e como os [downloads](src/downloads.rs) são tratados.
 - [Segurança e privacidade](SECURITY.md). Confira as conexões externas, a chave pública e os limites das verificações.
-- [Testes da 1.8.1](SECURITY.md#testes-da-181), [comparação histórica do executável da 1.7.2](SECURITY.md#comparação-local-da-172), [execuções no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions) e [dependências fixadas](Cargo.lock). O código do instalador fica em [tools/empacotar.ps1](tools/empacotar.ps1).
+- [Testes da 1.9.0](SECURITY.md#testes-da-190), [comparação histórica do executável da 1.7.2](SECURITY.md#comparação-local-da-172), [execuções no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions) e [dependências fixadas](Cargo.lock). O código do instalador fica em [tools/empacotar.ps1](tools/empacotar.ps1).
 - [Canal de distribuição](https://github.com/cjoaovictor955/vectrahorizon-updates). O GitHub hospeda os instaladores, o site e os laboratórios de teste.
 
 ## Linguagens do navegador
@@ -23,10 +33,10 @@ A [distribuição por linguagem](https://api.github.com/repos/cjoaovictor955/vec
 
 O certificado é autoassinado. O Windows pode exibir um aviso. Mantenha o SmartScreen ativo. Se houver divergência ou dúvida sobre a origem, não execute o arquivo.
 
-Para conferir a cópia da versão 1.8.1 pelo PowerShell 7.4 ou superior no Windows, baixe o MSI do link acima e execute na raiz deste projeto, após revisar o [verificador](tools/conferir_release.ps1).
+Para conferir a cópia da versão 1.9.0 pelo PowerShell 7.4 ou superior no Windows, baixe o MSI do link acima e execute na raiz deste projeto, após revisar o [verificador](tools/conferir_release.ps1).
 
 ```powershell
-./tools/conferir_release.ps1 -Arquivo "$HOME\Downloads\VectraHorizon-1.8.1-x64.msi"
+./tools/conferir_release.ps1 -Arquivo "$HOME\Downloads\VectraHorizon-1.9.0-x64.msi"
 ```
 
 O comando usa um manifesto assinado preservado nesta revisão. Não instala o navegador nem adiciona certificados ao Windows. A verificação do pacote e os testes do código são evidências distintas.
@@ -39,7 +49,7 @@ Instale o Rustup, o Visual Studio Build Tools com C++ para desktop e o Windows S
 cargo build --locked --release
 cargo test --locked --release
 cargo test --locked --release --all-features
-node --test tools/testar_classes.cjs tools/testar_cold.cjs src/audio/volume.test.cjs tools/wasm/test.cjs
+node --test tools/testar_classes.cjs tools/testar_cold.cjs tools/testar_player.cjs tools/testar_moderno.cjs tools/testar_escuro.cjs src/audio/volume.test.cjs tools/wasm/test.cjs tools/testar_picture.cjs
 ```
 
 O executável fica em `target\release\VectraHorizon.exe`, salvo se `CARGO_TARGET_DIR` indicar outro destino. A compilação local não recebe um canal embutido por padrão. Para reproduzir a configuração de distribuição, defina `$env:VECTRA_UPDATE_URL = 'https://cjoaovictor955.github.io/vectrahorizon-updates/'` antes de compilar. Uma configuração local em `canal.txt` pode prevalecer.

@@ -150,8 +150,8 @@ fn save(dir: &Path, tabs: &[Tab], active: usize) -> Result<()> {
             }
             pinned += 1;
         }
-        if index <= active {
-            selected = entries.len()
+        if index < active {
+            selected += 1;
         }
         if let Some(g) = &t.group {
             if previous == Some(g.id) {
@@ -170,6 +170,7 @@ fn save(dir: &Path, tabs: &[Tab], active: usize) -> Result<()> {
             && entries.len() == 1
             && entries[0].0.is_empty()
             && !entries[0].1
+            && !entries[0].3
             && groups.is_empty())
     {
         remove(&path)?;
@@ -179,6 +180,8 @@ fn save(dir: &Path, tabs: &[Tab], active: usize) -> Result<()> {
     if dir.join(OFF).try_exists()? {
         return Ok(());
     }
+    // As in load, count retained predecessors to prefer the next tab if the active one was skipped.
+    let selected = selected.min(entries.len() - 1);
     let mut data = if pinned != 0 {
         serde_json::to_vec(&(selected, entries, groups, pinned))?
     } else if groups.is_empty() {
@@ -297,18 +300,80 @@ fn resume(dir: &Path, enabled: &mut bool) -> Result<Option<(Vec<Tab>, usize)>> {
     Ok(session)
 }
 
+// In-memory undo keeps the original slot and a non-owning group identity.
+// Recycled numeric IDs must not attach a restored tab to an unrelated group.
+pub(super) struct Closed {
+    entry: Entry<String>,
+    index: usize,
+    pinned: bool,
+    muted: bool,
+    visual: crate::site_visual::Modes,
+    group: Option<(std::rc::Weak<crate::tabs::Group>, usize)>,
+}
+
+impl Closed {
+    fn capture(tabs: &[Tab], index: usize) -> Option<Self> {
+        let tab = tabs.get(index)?;
+        let (raw, reading, full, protected) = entry(tab)?;
+        if raw.is_empty() {
+            return None;
+        }
+        Some(Self {
+            entry: (raw.to_owned(), reading, full, protected),
+            index,
+            pinned: tab.pinned,
+            muted: tab.muted,
+            visual: tab.page.visual.get(),
+            group: tab.group.as_ref().map(|g| {
+                let offset = index - crate::tabs::block(tabs, index).start;
+                (std::rc::Rc::downgrade(g), offset)
+            }),
+        })
+    }
+
+    fn reopen(self, tabs: &[Tab], id: u64, now: u64) -> Result<(usize, Tab)> {
+        let mut tab = restore(id, now, self.entry)?;
+        tab.pinned = self.pinned;
+        tab.muted = self.muted;
+        tab.page.visual.set(self.visual);
+        let boundary = tabs.partition_point(|t| t.pinned);
+        if self.pinned {
+            return Ok((self.index.min(boundary), tab));
+        }
+        if let Some((group, offset)) = self.group
+            && let Some(original) = group.upgrade()
+            && let Some(i) = tabs.iter().position(|t| {
+                t.group
+                    .as_ref()
+                    .is_some_and(|g| std::rc::Rc::ptr_eq(g, &original))
+            })
+        {
+            let span = crate::tabs::block(tabs, i);
+            tab.group = Some(original);
+            return Ok(((span.start + offset).min(span.end), tab));
+        }
+        // Pins may have moved and a new group may straddle the old gap.
+        let mut gap = self.index.clamp(boundary, tabs.len());
+        if gap < tabs.len() && tabs[gap].group.is_some() {
+            let span = crate::tabs::block(tabs, gap);
+            if gap != span.start {
+                gap = span.end;
+            }
+        }
+        Ok((gap, tab))
+    }
+}
+
 impl Browser {
     pub(super) fn remember_closed(&mut self, index: usize) {
         if !self.restore_tabs || self.current().private || self.site.is_some() {
             return;
         }
-        if let Some((raw, reading, full, protected)) = entry(&self.tabs[index])
-            && !raw.is_empty()
-        {
+        if let Some(record) = Closed::capture(&self.tabs, index) {
             if self.closed.len() == 8 {
                 self.closed.remove(0);
             }
-            self.closed.push((raw.to_owned(), reading, full, protected));
+            self.closed.push(record);
         }
     }
 
@@ -317,11 +382,15 @@ impl Browser {
             return Err("Limite de 128 abas atingido.".into());
         }
         if let Some(record) = self.closed.pop() {
-            let tab = restore(self.next_id, self.now(), record)?;
+            let (at, tab) = record.reopen(&self.tabs, self.next_id, self.now())?;
             self.expand_site();
             self.next_id += 1;
-            self.tabs.push(tab);
-            self.select(self.tabs.len() - 1)?;
+            self.tabs.insert(at, tab);
+            // Keep the previous owner selected until foreground() records the switch.
+            if self.active >= at {
+                self.active += 1;
+            }
+            self.select(at)?;
         }
         Ok(())
     }
@@ -352,6 +421,108 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_follows_the_live_group_and_restores_modes_without_a_view() -> Result<()> {
+        let mut tabs: Vec<_> = (1..=5).map(|id| Tab::new(id, 0, false)).collect();
+        let group = crate::tabs::Group::new(1, "Material", 0, false)?;
+        for t in &mut tabs[1..4] {
+            t.group = Some(group.clone());
+        }
+        tabs[2].url = "https://example.org/guia".into();
+        tabs[2].muted = true;
+        tabs[2].protected = true;
+        let visual = crate::site_visual::Modes {
+            dark: true,
+            modern: crate::site_visual::Modern::Automatic,
+        };
+        tabs[2].page.visual.set(visual);
+        let record = Closed::capture(&tabs, 2).unwrap();
+        tabs.remove(2);
+        tabs.remove(0);
+        let (at, t) = record.reopen(&tabs, 6, 2)?;
+        assert_eq!(at, 1);
+        assert_eq!(t.id, 6);
+        assert!(std::rc::Rc::ptr_eq(t.group.as_ref().unwrap(), &group));
+        assert!(t.protected && t.muted && t.view.is_none());
+        assert_eq!(t.page.visual.get(), visual);
+        assert_eq!(t.queued.unwrap().as_str(), "https://example.org/guia");
+        Ok(())
+    }
+
+    #[test]
+    fn undo_never_splits_a_new_group_or_crosses_the_pinned_prefix() -> Result<()> {
+        let mut tabs: Vec<_> = (1..=5).map(|id| Tab::new(id, 0, false)).collect();
+        tabs[2].group = Some(crate::tabs::Group::new(1, "Antigo", 0, false)?);
+        tabs[2].url = "https://example.org/".into();
+        let record = Closed::capture(&tabs, 2).unwrap();
+        tabs.remove(2);
+        let reused = crate::tabs::Group::new(1, "Novo", 1, false)?;
+        for t in &mut tabs[1..3] {
+            t.group = Some(reused.clone());
+        }
+        let (at, t) = record.reopen(&tabs, 6, 2)?;
+        assert_eq!(at, 3);
+        assert!(t.group.is_none() && !t.pinned);
+        tabs[0].url = "https://example.org/".into();
+        let plain = Closed::capture(&tabs, 0).unwrap();
+        tabs[0].pinned = true;
+        assert_eq!(plain.reopen(&tabs, 7, 3)?.0, 1);
+        let pin = Closed::capture(&tabs, 0).unwrap();
+        tabs.remove(0);
+        let (at, t) = pin.reopen(&tabs, 8, 4)?;
+        assert_eq!(at, 0);
+        assert!(t.pinned && t.group.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_rejects_private_sensitive_and_blank_addresses() {
+        let mut tabs = [Tab::new(1, 0, false)];
+        assert!(Closed::capture(&tabs, 0).is_none());
+        tabs[0].url = "https://example.org/?access_token=secret".into();
+        assert!(Closed::capture(&tabs, 0).is_none());
+        tabs[0].url = "https://example.org/".into();
+        tabs[0].private = true;
+        assert!(Closed::capture(&tabs, 0).is_none());
+    }
+
+    #[test]
+    fn saving_an_omitted_selection_prefers_the_next_tab_then_the_last() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vh-{:032x}", u128::from(GUID::new()?)));
+        let mut tabs: Vec<_> = (1..=5).map(|id| Tab::new(id, 0, id == 3)).collect();
+        tabs[0].pinned = true;
+        tabs[1].url = "https://example.org/?token=secret".into();
+        tabs[3].url = "https://example.org/next".into();
+        tabs[3].group = Some(crate::tabs::Group::new(1, "Grupo", 0, false)?);
+        tabs[4].url = "https://example.org/#access_token=secret".into();
+        for (active, expected) in [(0, 0), (1, 1), (2, 1), (3, 1), (4, 1)] {
+            save(&dir, &tabs, active)?;
+            let (restored, selected) = load(&dir)?.unwrap();
+            assert_eq!((restored.len(), selected), (2, expected), "active={active}");
+            assert!(restored[0].pinned && restored[1].group.is_some());
+            assert_eq!(restored[1].queued.as_ref().unwrap().path(), "/next");
+        }
+        remove(&dir.join(FILE))?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_home_tab_keeps_its_manual_protection() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vh-{:032x}", u128::from(GUID::new()?)));
+        let mut tab = Tab::new(1, 0, false);
+        tab.protected = true;
+        save(&dir, std::slice::from_ref(&tab), 0)?;
+        let (tabs, selected) = load(&dir)?.unwrap();
+        assert!(tabs[selected].home() && tabs[selected].protected);
+        tab.protected = false;
+        save(&dir, &[tab], 0)?;
+        assert!(load(&dir)?.is_none());
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn regression_blocked_address_keeps_other_tabs_and_group_boundaries() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vh-{:032x}", u128::from(GUID::new()?)));

@@ -6,7 +6,7 @@
 
   const session = navigator.mediaSession;
   const set = session.setActionHandler;
-  const actions = new Set(['previoustrack', 'nexttrack', 'seekbackward', 'seekforward', 'skipad']);
+  const actions = new Set(['previoustrack', 'nexttrack', 'seekbackward', 'seekforward', 'seekto', 'skipad']);
   const site = new Map();
   const active = new Map();
   // Media Session has no getter. Track just the actions we temporarily replace
@@ -62,25 +62,36 @@
       const player = current() && ad();
       if (player) skipButton(player)?.click();
     }
-    function seek(direction) {
-      if (!current() || ad() || !Number.isFinite(video.duration)) return;
-      const time = video.currentTime;
+    function seek(time, delta) {
+      // Relative jumps stay in the current range. Absolute positions can
+      // select another available range, but never a gap between ranges.
       const ranges = video.seekable;
       for (let i = 0; i < ranges.length; i++) {
         const start = ranges.start(i), end = ranges.end(i);
         if (time >= start && time <= end) {
-          video.currentTime = Math.max(start, Math.min(end, time + direction * 10));
+          video.currentTime = Math.max(start, Math.min(end, time + delta));
           break;
         }
       }
     }
-    const forward = () => seek(1);
-    const backward = () => seek(-1);
-    function track(details) {
+    function jump(direction, offset = 10) {
+      if (!current() || ad() || !Number.isFinite(video.duration) ||
+          !Number.isFinite(offset) || offset <= 0) return;
+      seek(video.currentTime, direction * offset);
+    }
+    const forward = details => jump(1, details?.seekOffset);
+    const backward = details => jump(-1, details?.seekOffset);
+    function transport(details) {
       if (!current() || ad()) return;
       const original = site.get(details.action);
       if (original) return original.call(session, details);
-      seek(details.action === 'nexttrack' ? 1 : -1);
+      if (details.action === 'seekto') {
+        if (Number.isFinite(video.duration) && Number.isFinite(details.seekTime)) {
+          seek(details.seekTime, 0);
+        }
+      } else {
+        jump(details.action === 'nexttrack' ? 1 : -1);
+      }
     }
     function update() {
       if (!current()) return;
@@ -89,8 +100,9 @@
       const canSeek = !player && Number.isFinite(video.duration) && video.seekable.length;
       // Some WebView2 layouts accept skipad but only draw the track buttons.
       assign('skipad', canSkip ? skip : undefined);
-      assign('nexttrack', canSkip ? skip : canSeek ? track : undefined);
-      assign('previoustrack', canSeek ? track : undefined);
+      assign('nexttrack', canSkip ? skip : canSeek ? transport : undefined);
+      assign('previoustrack', canSeek ? transport : undefined);
+      assign('seekto', canSeek ? transport : undefined);
       assign('seekforward', canSeek ? forward : undefined);
       assign('seekbackward', canSeek ? backward : undefined);
     }

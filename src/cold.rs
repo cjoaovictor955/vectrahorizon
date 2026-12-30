@@ -49,13 +49,21 @@ struct ColdPlan {
 }
 
 impl ColdPlan {
+    fn min_pages(unfocused_since: Option<u64>) -> usize {
+        if unfocused_since.is_some() {
+            MIN_PAGES
+        } else {
+            LARGE_SESSION
+        }
+    }
+
     fn new(
         pages: usize,
         reserve: usize,
         unfocused_since: Option<u64>,
         last_switch: u64,
     ) -> Option<Self> {
-        if pages < MIN_PAGES {
+        if pages < Self::min_pages(unfocused_since) {
             return None;
         }
         let (delay, earliest) = if pages < LARGE_SESSION {
@@ -201,7 +209,7 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    fn approved(&self) -> bool {
+    pub(super) fn approved(&self) -> bool {
         matches!(self.cost.load(Ordering::Acquire), ORDINARY | CHEAP)
     }
 
@@ -391,7 +399,11 @@ impl Browser {
     }
 
     fn cold_plan(&self) -> Option<ColdPlan> {
-        if !matches!(self.mode, Mode::Economy) || self.tabs.len() < MIN_PAGES {
+        // Each tab contributes at most one live or parked page. Check the
+        // upper bound before walking the controllers on every window event.
+        if !matches!(self.mode, Mode::Economy)
+            || self.tabs.len() < ColdPlan::min_pages(self.unfocused_since)
+        {
             return None;
         }
         let mut count = 0;
@@ -555,6 +567,7 @@ impl Browser {
         let mut record = Tab::new(self.next_id, now, false);
         self.next_id += 1;
         record.parked = Some(target);
+        record.page.visual.set(self.tabs[i].page.visual.get());
         record.muted = self.tabs[i].muted;
         record.pinned = self.tabs[i].pinned;
         record.volume = self.tabs[i].volume;
@@ -724,6 +737,37 @@ mod tests {
     }
 
     #[test]
+    fn release_requires_both_suspension_and_approval_in_either_order() {
+        use crate::Sleep;
+        let mut tab = Tab::new(1, 0, false);
+        let reply = Arc::new(AtomicU8::new(KEEP));
+        tab.sleep = Sleep::Sleeping;
+        assert!(!tab.may_release());
+        tab.probe = Some(Probe {
+            cost: reply.clone(),
+            target: destination("https://example.org/").unwrap(),
+        });
+        assert!(!tab.may_release());
+        reply.store(ORDINARY, Ordering::Release);
+        assert!(tab.may_release());
+
+        reply.store(CHEAP, Ordering::Release);
+        for state in [
+            Sleep::Awake,
+            Sleep::Refused,
+            Sleep::WakeRequested,
+            Sleep::Pending,
+        ] {
+            tab.sleep = state;
+            assert!(!tab.may_release());
+        }
+        tab.sleep = Sleep::Sleeping;
+        assert!(tab.may_release());
+        tab.probe = None;
+        assert!(!tab.may_release());
+    }
+
+    #[test]
     fn static_visits_can_retire_while_busy_or_valuable_tabs_keep_their_budget() {
         let mut t = Tab::new(1, 0, false);
         t.hidden_at = std::time::Duration::from_secs(45);
@@ -863,6 +907,8 @@ mod tests {
 
     #[test]
     fn small_sessions_need_three_pages_and_continuous_window_inactivity() {
+        assert_eq!(ColdPlan::min_pages(None), 6);
+        assert_eq!(ColdPlan::min_pages(Some(0)), 3);
         assert!(ColdPlan::new(2, 0, Some(10), 20).is_none());
         for pages in 3..=5 {
             assert!(ColdPlan::new(pages, 1, None, 50).is_none());

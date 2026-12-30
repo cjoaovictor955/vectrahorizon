@@ -128,6 +128,14 @@ pub enum FileKind {
     Disguised,
 }
 
+fn invisible_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{034f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 pub fn classify(name: &str) -> FileKind {
     let name = name.trim_end_matches([' ', '.']);
     let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -219,20 +227,18 @@ pub fn classify(name: &str) -> FileKind {
     if stem
         .split(['.', '\u{2024}', '\u{fe52}', '\u{ff0e}'])
         .skip(1)
-        .map(str::trim)
         .any(|part| {
             if part.is_ascii() {
+                let part = part.trim();
                 return DECOYS.iter().any(|s| s.eq_ignore_ascii_case(part));
             }
             // Only normalize the apparent extension for detection. The
             // destination and the actual filename remain untouched.
+            let part = part.trim_matches(|c: char| c.is_whitespace() || invisible_mark(c));
             let mut normalized = [0u8; 8];
             let mut len = 0;
             for c in part.chars() {
-                if matches!(
-                    c,
-                    '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}'
-                ) {
+                if invisible_mark(c) {
                     continue;
                 }
                 if len == normalized.len() {
@@ -361,6 +367,22 @@ mod tests {
         assert_eq!(classify("fatura.pdf.exe. "), FileKind::Disguised);
         assert_eq!(classify("relatorio.pdf"), FileKind::Ordinary);
     }
+    #[test]
+    fn apparent_extensions_ignore_invisible_marks_and_outer_padding_only() {
+        for name in [
+            "nota.p\u{034f}df.EXE",
+            "imagem.ｊｐｇ\u{fe0f}.cmd",
+            "foto.\u{e0100} png \u{200b}.msi",
+            "recibo.pdf\u{a0}\u{2060}.scr",
+        ] {
+            assert_eq!(classify(name), FileKind::Disguised, "{name:?}");
+            assert!(reason(DEFAULT, false, classify(name)).is_some());
+        }
+        assert_eq!(classify("guia.p df.exe"), FileKind::Program);
+        assert_eq!(classify("kit.☀\u{fe0f}.exe"), FileKind::Program);
+        assert_eq!(classify("nota.pdf.e\u{034f}xe"), FileKind::Ordinary);
+    }
+
     #[test]
     fn compatibility_dots_only_count_in_decoys() {
         for dot in ['\u{2024}', '\u{fe52}', '\u{ff0e}'] {

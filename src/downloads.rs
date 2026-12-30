@@ -59,7 +59,7 @@ struct Item {
 enum Phase {
     Pending(Pending),
     Transfer(Transfer),
-    Saved(PathBuf),
+    Saved(PathBuf, Duration),
     Stopped(&'static str),
 }
 
@@ -74,6 +74,7 @@ struct Pending {
 }
 
 struct Transfer {
+    started: Instant,
     operation: ICoreWebView2DownloadOperation,
     token: i64,
     changed: Rc<Cell<bool>>,
@@ -183,6 +184,7 @@ impl Manager {
         scope: Option<u64>,
         mut update: impl FnMut(u64, i32, &str) -> bool,
     ) -> bool {
+        let mut detail = String::new();
         self.0
             .borrow()
             .items
@@ -191,7 +193,10 @@ impl Manager {
                 item.scope == scope
                     && matches!(&item.phase, Phase::Transfer(t) if t.paused.is_none())
             })
-            .all(|item| update(item.id, item.meter.progress(), &item.meter.detail()))
+            .all(|item| {
+                item.meter.write_detail(&mut detail);
+                update(item.id, item.meter.progress(), &detail)
+            })
     }
 
     // The native sink only copies text. It must not pump messages while borrowed.
@@ -337,13 +342,13 @@ impl Manager {
                     }
                 }
                 #[cfg(not(feature = "dev-mcp"))]
-                Phase::Saved(path) => {
+                Phase::Saved(path, _) => {
                     let path = path.clone();
                     drop(state);
                     return destination::reveal(&path);
                 }
                 #[cfg(feature = "dev-mcp")]
-                Phase::Pending(_) | Phase::Saved(_) => {
+                Phase::Pending(_) | Phase::Saved(..) => {
                     let _ = window;
                     return Err(
                         "Diálogos e Explorer desativados na versão de desenvolvimento.".into(),
@@ -644,9 +649,9 @@ impl Item {
         // The deferral is consumed even when the runtime rejects the path.
         // Refresh the badge and suspension policy on that failure path too.
         let transfer = pending.start(stage).inspect_err(|_| post(Msg::Downloads))?;
+        self.meter.time = transfer.started;
         self.phase = Phase::Transfer(transfer);
         self.name = name.to_owned();
-        self.meter.time = Instant::now();
         Ok(())
     }
 
@@ -695,10 +700,14 @@ impl Item {
                 };
                 (detail, primary, self.meter.progress())
             }
-            Phase::Saved(path) => {
+            Phase::Saved(path, elapsed) => {
                 debug_assert!(path.is_absolute());
                 (
-                    format!("Concluído • {}", Size(self.meter.bytes)),
+                    format!(
+                        "Concluído • {} • {}",
+                        Size(self.meter.bytes),
+                        Elapsed(*elapsed)
+                    ),
                     "Mostrar na pasta",
                     100,
                 )
@@ -736,6 +745,8 @@ impl Pending {
                 .SetResultFilePath(&HSTRING::from(stage.file.as_path()))?;
             self.operation.add_StateChanged(&handler, &mut token)?;
             let transfer = Transfer {
+                // Include pauses and final publication, but not the user's decision time.
+                started: Instant::now(),
                 operation: self.operation.clone(),
                 token,
                 changed,
@@ -810,7 +821,7 @@ impl Transfer {
                 }
                 COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
                     let phase = match self.stage.take().map(Stage::publish) {
-                        Some(Ok(path)) => Phase::Saved(path),
+                        Some(Ok(path)) => Phase::Saved(path, self.started.elapsed()),
                         _ => Phase::Stopped("Falha ao salvar • confira o destino"),
                     };
                     return Ok(Some(phase));
@@ -888,6 +899,7 @@ struct Meter {
     baseline: i64,
     total: i64,
     speed: f64,
+    waiting: bool,
 }
 
 impl Meter {
@@ -898,6 +910,7 @@ impl Meter {
             baseline: 0,
             total,
             speed: 0.,
+            waiting: false,
         }
     }
 
@@ -905,6 +918,7 @@ impl Meter {
         self.time = now;
         self.baseline = self.bytes;
         self.speed = 0.;
+        self.waiting = false;
     }
 
     fn sample(&mut self, bytes: i64, now: Instant) {
@@ -913,7 +927,11 @@ impl Meter {
         self.bytes = bytes.max(0);
         if restarted || (self.bytes == self.baseline && elapsed >= 3.) {
             self.reset_rate(now);
+            self.waiting = !restarted;
             return;
+        }
+        if self.bytes != self.baseline {
+            self.waiting = false;
         }
         // A state change can be followed immediately by a timer event.
         // Accumulate short samples instead of extrapolating from a few ms.
@@ -939,25 +957,56 @@ impl Meter {
     }
 
     fn detail(&self) -> String {
+        let mut detail = String::new();
+        self.write_detail(&mut detail);
+        detail
+    }
+
+    fn write_detail(&self, detail: &mut String) {
         use std::fmt::Write;
-        let mut detail = String::with_capacity(68);
+        detail.clear();
+        detail.reserve(68);
         write!(detail, "{}", Size(self.bytes)).unwrap();
         if self.total > 0 {
             write!(detail, " de {}", Size(self.total)).unwrap();
         }
-        if self.speed >= 1. {
+        if self.total > 0 && self.bytes == self.total {
+            detail.push_str(" • Finalizando");
+        } else if self.waiting {
+            detail.push_str(" • Aguardando dados");
+        } else if self.speed >= 1. {
             write!(detail, " • {}/s", Size(self.speed as i64)).unwrap();
             if self.total > self.bytes {
                 let seconds = ((self.total - self.bytes) as f64 / self.speed).ceil() as u64;
                 match seconds {
                     0..=59 => write!(detail, " • ~{seconds} s"),
                     60..=3599 => write!(detail, " • ~{} min {:02} s", seconds / 60, seconds % 60),
-                    _ => write!(detail, " • ~{} h", seconds.div_ceil(3600)),
+                    _ => {
+                        let minutes = seconds.div_ceil(60);
+                        let hours = minutes / 60;
+                        match minutes % 60 {
+                            0 => write!(detail, " • ~{hours} h"),
+                            rest => write!(detail, " • ~{hours} h {rest:02} min"),
+                        }
+                    }
                 }
                 .unwrap();
             }
         }
-        detail
+    }
+}
+
+struct Elapsed(Duration);
+
+impl std::fmt::Display for Elapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.0.as_secs();
+        match seconds {
+            0 => f.write_str("menos de 1 s"),
+            1..=59 => write!(f, "{seconds} s"),
+            60..=3599 => write!(f, "{} min {:02} s", seconds / 60, seconds % 60),
+            _ => write!(f, "{} h {:02} min", seconds / 3600, seconds / 60 % 60),
+        }
     }
 }
 
@@ -1023,6 +1072,26 @@ mod tests {
     }
 
     #[test]
+    fn saved_row_keeps_duration_and_reveal_action_in_its_private_scope() {
+        let manager = Manager::default();
+        let mut item = finished(8, 4, true);
+        item.meter.bytes = 100;
+        item.phase = Phase::Saved(
+            PathBuf::from(r"C:\dados\arquivo-8"),
+            Duration::from_secs(63),
+        );
+        manager.0.borrow_mut().items.push(item);
+        assert!(manager.rows(None).is_empty());
+        assert!(manager.rows(Some(5)).is_empty());
+        let row = manager.rows(Some(4)).pop().unwrap();
+        assert_eq!(row.detail, "Concluído • 100 B • 1 min 03 s");
+        assert_eq!(row.primary, "Mostrar na pasta");
+        assert_eq!(row.progress, 100);
+        manager.close_tab(4);
+        assert!(manager.rows(Some(4)).is_empty());
+    }
+
+    #[test]
     fn byte_units_and_eta_round_once() {
         assert_eq!(Size(999).to_string(), "999 B");
         assert_eq!(Size(1_048_576).to_string(), "1,0 MB");
@@ -1032,6 +1101,95 @@ mod tests {
         let mut meter = Meter::new(91_000_000);
         meter.sample(1_000_000, meter.time + Duration::from_secs(1));
         assert_eq!(meter.detail(), "1,0 MB de 91,0 MB • 1,0 MB/s • ~1 min 30 s");
+    }
+
+    #[test]
+    fn long_download_eta_rounds_up_to_minutes_instead_of_whole_hours() {
+        for (remaining, expected) in [
+            (3599, "~59 min 59 s"),
+            (3600, "~1 h"),
+            (3601, "~1 h 01 min"),
+            (5400, "~1 h 30 min"),
+            (7199, "~2 h"),
+            (7200, "~2 h"),
+        ] {
+            let mut meter = Meter::new(remaining + 1);
+            meter.sample(1, meter.time + Duration::from_secs(1));
+            let detail = meter.detail();
+            assert!(detail.ends_with(expected), "{remaining} s: {detail}");
+        }
+    }
+
+    #[test]
+    fn completed_duration_uses_elapsed_time_without_eta_rounding() {
+        for (millis, expected) in [
+            (999, "menos de 1 s"),
+            (1000, "1 s"),
+            (59_999, "59 s"),
+            (60_000, "1 min 00 s"),
+            (3_599_999, "59 min 59 s"),
+            (3_600_000, "1 h 00 min"),
+            (3_660_001, "1 h 01 min"),
+        ] {
+            assert_eq!(Elapsed(Duration::from_millis(millis)).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn waiting_replaces_stale_eta_until_the_next_byte() {
+        let mut meter = Meter::new(4096);
+        let start = meter.time;
+        meter.sample(1024, start + Duration::from_secs(1));
+        meter.sample(1024, start + Duration::from_millis(3999));
+        assert!(meter.detail().ends_with("~3 s"));
+        for seconds in [4, 5, 7] {
+            meter.sample(1024, start + Duration::from_secs(seconds));
+            assert_eq!(meter.detail(), "1,0 kB de 4,1 kB • Aguardando dados");
+        }
+        meter.sample(1025, start + Duration::from_millis(7001));
+        assert_eq!(meter.detail(), "1,0 kB de 4,1 kB");
+        meter.sample(2048, start + Duration::from_secs(8));
+        assert!(meter.detail().ends_with("~2 s"));
+    }
+
+    #[test]
+    fn waiting_for_first_byte_and_resetting_after_pause_need_no_known_size() {
+        let mut meter = Meter::new(-1);
+        let now = meter.time + Duration::from_secs(3);
+        meter.sample(0, now);
+        assert_eq!(meter.detail(), "0 B • Aguardando dados");
+        meter.reset_rate(now);
+        assert_eq!(meter.detail(), "0 B");
+        meter.sample(100, now + Duration::from_secs(1));
+        assert_eq!(meter.detail(), "100 B • 100 B/s");
+    }
+
+    #[test]
+    fn reaching_announced_size_does_not_report_publication() {
+        let mut meter = Meter::new(1024);
+        let start = meter.time;
+        for seconds in [1, 5] {
+            meter.sample(1024, start + Duration::from_secs(seconds));
+            assert_eq!(meter.detail(), "1,0 kB de 1,0 kB • Finalizando");
+            assert_eq!(meter.progress(), 99);
+        }
+        meter.sample(0, start + Duration::from_secs(6));
+        assert_eq!(meter.detail(), "0 B de 1,0 kB");
+    }
+
+    #[test]
+    fn progress_buffer_reuse_clears_the_previous_size_speed_and_eta() {
+        let mut buffer = String::new();
+        let mut first = Meter::new(5401);
+        first.sample(1, first.time + Duration::from_secs(1));
+        first.write_detail(&mut buffer);
+        assert_eq!(buffer, "1 B de 5,4 kB • 1 B/s • ~1 h 30 min");
+        let storage = buffer.as_ptr();
+        let mut next = Meter::new(-1);
+        next.sample(65, next.time + Duration::from_millis(10));
+        next.write_detail(&mut buffer);
+        assert_eq!(buffer, "65 B");
+        assert_eq!(buffer.as_ptr(), storage);
     }
 
     #[test]

@@ -11,8 +11,16 @@ const QUIET_AFTER_SUSPEND: Duration = Duration::from_millis(500);
 
 // After the ordinary standby grace period, let visibility resume the
 // renderer. A separate Resume can run a queued timer ahead of presentation.
-pub(super) fn recent_switch(elapsed: Duration, hidden: Duration) -> bool {
-    elapsed.checked_sub(hidden).is_some_and(|age| age < DELAY)
+pub(super) fn recent_switch(
+    elapsed: Duration,
+    hidden: Duration,
+    leaving_idle: bool,
+    brief: bool,
+) -> bool {
+    // On the first switch out of LOW the outgoing controller still needs
+    // its normal budget restored. Avoid starting a hidden timer alongside
+    // that handoff. On the next switch overlap Resume with native layout.
+    (!leaving_idle || !brief) && elapsed.checked_sub(hidden).is_some_and(|age| age < DELAY)
 }
 
 // VectraFlux observes only the initial burst. Two readings suffice on small
@@ -22,7 +30,7 @@ pub(super) struct Recovery {
     end: Instant,
     pid: u32,
     peak: u64,
-    previous: Option<(Instant, u64)>,
+    previous: Option<(u64, u64)>, // working set in MiB, cumulative CPU in ms
     reducing: bool,
 }
 impl Recovery {
@@ -58,8 +66,14 @@ impl Recovery {
         if self.pid != 0 && pid != self.pid {
             return None;
         }
+        // A regressing cumulative CPU counter invalidates the previous
+        // peak even if Windows has reused the same numeric PID.
+        let last = match self.previous {
+            Some((previous_mb, old)) => Some((previous_mb, cpu.checked_sub(old)?)),
+            None => None,
+        };
         self.pid = pid;
-        let last = self.previous.replace((now, cpu));
+        self.previous = Some((mb, cpu));
         self.peak = self.peak.max(mb);
         let wait = if self.peak < 320 {
             if last.is_some() {
@@ -70,18 +84,26 @@ impl Recovery {
             if mb >= 192 { 2 } else { 4 }
         } else if self.peak - mb >= 192
             && mb <= self.peak / 2
-            && last.is_some_and(|(t, old)| {
-                cpu.checked_sub(old)
-                    .is_some_and(|ms| u128::from(ms) * 15 < now.duration_since(t).as_millis())
-            })
+            // Readings are at least one second apart. A skipped or delayed
+            // sample must not dilute a recent burst of CPU activity.
+            && last.is_some_and(|(_, ms)| u128::from(ms) * 15 < 1000)
         {
             self.reducing = true;
+            2
+        } else if mb == self.peak
+            && last == Some((mb, 0))
+            && self.end.duration_since(now) >= Duration::from_secs(3)
+        {
+            // Skip one process enumeration on an idle plateau. Leave room
+            // for the last reading before the observation window closes.
             2
         } else {
             1
         };
         self.due = (now + Duration::from_secs(wait)).min(self.end);
-        Some(self.due)
+        // At the window boundary no further sample is allowed. Only a
+        // temporary LOW target needs an event there to restore NORMAL.
+        (self.reducing || self.due < self.end).then_some(self.due)
     }
 }
 
@@ -179,6 +201,9 @@ impl Tab {
 
     pub(super) fn reset_standby(&mut self) {
         self.recovery = None;
+        if matches!(self.standby, Standby::Normal | Standby::Unsupported) {
+            return;
+        }
         // If the runtime failed to restore the target, retry only on explicit
         // wake/navigation. Do not schedule a timer or mix it with TrySuspend.
         if matches!(self.standby, Standby::RestoreFailed) {
@@ -193,7 +218,7 @@ impl Tab {
 }
 
 impl Browser {
-    pub(super) fn standby_deadline(&mut self, settled: bool) -> Option<Instant> {
+    pub(super) fn standby_deadline(&mut self, settled: bool, group: bool) -> Option<Instant> {
         // Only the selected page owns this timer, even with queued links.
         let tab = self.tabs.get(self.active)?;
         tab.view.as_ref()?;
@@ -215,12 +240,16 @@ impl Browser {
             && !tab.audio
             && tab.sleep == Sleep::Awake
             && tab.page.has_document();
-        // Only count once, when arming a new grace period. A timer already
-        // in flight must never slide with page events or background releases.
+        // Most foreground events have neither a pending sample nor a
+        // target to restore. Skip the controller checks and clock read.
+        if !allowed && tab.recovery.is_none() && matches!(tab.standby, Standby::Normal) {
+            return None;
+        }
+        // Confirmations in the scheduler pass may shorten an existing grace
+        // period. update_after never slides its original deadline forwards.
         // A burst is a short-lived signal, derived from the existing suspend
         // replies. Only the remaining awake, visible page changes its target.
-        let delay = if settled
-            && allowed
+        let quiet_window = allowed
             && self.unfocused_since.is_some()
             && self.minimized.is_none()
             && self.panel == crate::Panel::Page
@@ -228,24 +257,20 @@ impl Browser {
             && !tab.pinned
             && !tab.game
             && !tab.awaiting_rules
-            && !tab.awaiting_profile
-        {
+            && !tab.awaiting_profile;
+        // A lone document opened briefly and left in a background window
+        // has no hidden controllers to acknowledge. Use the group grace, not
+        // the burst shortcut. Focus still restores NORMAL immediately.
+        let lone = quiet_window && self.tabs.len() == 1 && tab.brief_visit();
+        let delay = if settled && quiet_window {
             QUIET_AFTER_SUSPEND
-        } else if allowed
-            && matches!(tab.standby, Standby::Normal)
-            && self.tabs.len() > crate::cold::SETTLED
-            && self
-                .tabs
-                .iter()
-                .filter(|t| !t.private && t.sleep.asleep() && t.can_sleep(false))
-                .nth(crate::cold::SETTLED - 1)
-                .is_some()
-        {
+        } else if lone || (allowed && group) {
             SETTLED_DELAY
         } else {
             DELAY
         };
-        let observe = matches!(self.mode, Mode::Economy)
+        let observe = tab.recovery.is_some()
+            && matches!(self.mode, Mode::Economy)
             && tab.visible
             && !tab.loading
             && !tab.private
@@ -290,13 +315,37 @@ mod tests {
     #[test]
     fn early_resume_stops_at_the_ordinary_standby_deadline() {
         let hidden = Duration::from_secs(64);
-        assert!(!recent_switch(Duration::ZERO, hidden));
-        assert!(recent_switch(
-            hidden + DELAY - Duration::from_millis(1),
-            hidden
-        ));
-        assert!(!recent_switch(hidden + DELAY, hidden));
-        assert!(!recent_switch(hidden + DELAY * 8, hidden));
+        let recent = hidden + DELAY - Duration::from_millis(1);
+        assert!(!recent_switch(Duration::ZERO, hidden, true, false));
+        assert!(recent_switch(recent, hidden, true, false));
+        assert!(!recent_switch(recent, hidden, true, true));
+        assert!(recent_switch(recent, hidden, false, false));
+        assert!(recent_switch(recent, hidden, false, true));
+        assert!(!recent_switch(hidden + DELAY, hidden, true, false));
+        assert!(!recent_switch(hidden + DELAY * 8, hidden, false, false));
+    }
+
+    #[test]
+    fn settling_group_can_shorten_a_pending_wait_but_cannot_delay_or_force_it() {
+        let now = Instant::now();
+        let mut target = Standby::Normal;
+        let armed = target.update_after(true, now, DELAY, |_| panic!());
+        assert_eq!(armed, Some(now + DELAY));
+        let confirmation = now + Duration::from_secs(1);
+        let due = confirmation + SETTLED_DELAY;
+        assert_eq!(
+            target.update_after(true, confirmation, SETTLED_DELAY, |_| panic!()),
+            Some(due)
+        );
+        assert_eq!(
+            target.update_after(true, confirmation, DELAY, |_| panic!()),
+            Some(due)
+        );
+        assert_eq!(
+            target.update_after(false, due, SETTLED_DELAY, |_| panic!()),
+            None
+        );
+        assert!(matches!(target, Standby::Normal));
     }
 
     #[test]
@@ -320,6 +369,74 @@ mod tests {
             r.advance(at(4), || Some((7, 140, 8)));
             assert!(r.advance(at(8), || sample).is_none());
             assert!(!r.reducing);
+        }
+    }
+
+    #[test]
+    fn idle_peak_spaces_reads_but_keeps_the_last_opportunity_to_recover() {
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut r = Recovery::new(start);
+        let mut reads = Vec::new();
+        for sec in 4..=23 {
+            let due = r.advance(at(sec), || {
+                reads.push(sec);
+                Some((7, if sec == 23 { 180 } else { 600 }, 800))
+            });
+            assert!(due.is_some());
+            assert_eq!(r.reducing, sec == 23);
+        }
+        assert_eq!(reads, [4, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23]);
+        assert_eq!(r.advance(at(24), || panic!()), None);
+
+        let mut late = Recovery::new(start);
+        assert_eq!(late.advance(at(21), || Some((7, 600, 800))), Some(at(22)));
+        assert_eq!(late.advance(at(22), || Some((7, 600, 800))), Some(at(23)));
+        assert_eq!(late.advance(at(23), || Some((7, 180, 866))), Some(at(24)));
+        assert!(late.reducing);
+    }
+
+    #[test]
+    fn spaced_reads_do_not_dilute_activity_or_delay_the_next_busy_sample() {
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut r = Recovery::new(start);
+        for (sec, mb, cpu, due) in [
+            (4, 400, 100, 5),
+            (5, 600, 100, 6),
+            (6, 600, 110, 7),
+            (7, 600, 110, 9),
+            (9, 180, 177, 10),
+            (10, 180, 243, 12),
+        ] {
+            assert_eq!(r.advance(at(sec), || Some((7, mb, cpu))), Some(at(due)));
+            assert_eq!(r.reducing, sec == 10);
+        }
+        assert_eq!(r.advance(at(12), || panic!()), None);
+    }
+
+    #[test]
+    fn decreasing_cpu_invalidates_the_renderer_peak() {
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut r = Recovery::new(start);
+        assert_eq!(r.advance(at(4), || Some((7, 600, 800))), Some(at(5)));
+        // Even if the PID looks unchanged, a cumulative counter cannot go
+        // backwards. The earlier peak no longer belongs to a reliable series.
+        assert_eq!(r.advance(at(5), || Some((7, 500, 10))), None);
+        assert!(!r.reducing);
+    }
+
+    #[test]
+    fn final_sample_only_schedules_a_wakeup_to_restore_the_target() {
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        for (mb, expected) in [(500, None), (160, Some(at(24)))] {
+            let mut r = Recovery::new(start);
+            assert_eq!(r.advance(at(4), || Some((7, 600, 800))), Some(at(5)));
+            assert_eq!(r.advance(at(23), || Some((7, mb, 810))), expected);
+            assert_eq!(r.reducing, expected.is_some());
+            assert_eq!(r.advance(at(24), || panic!()), None);
         }
     }
 

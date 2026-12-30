@@ -187,10 +187,16 @@ pub(super) fn update_status(message: &str, busy: bool) {
     unsafe { vh_update_status(wide(message).as_ptr(), busy.into()) }
 }
 pub(super) fn wide(s: &str) -> Vec<u16> {
-    let mut out = Vec::with_capacity(s.len() + 1);
+    let mut out = Vec::new();
+    write_wide(&mut out, s);
+    out
+}
+
+fn write_wide(out: &mut Vec<u16>, s: &str) {
+    out.clear();
+    out.reserve_exact(s.len() + 1);
     out.extend(s.encode_utf16().take_while(|&x| x != 0));
     out.push(0);
-    out
 }
 
 // Most toolbar updates have no panel text. The native side needs an empty
@@ -298,6 +304,16 @@ pub fn queue_modifier() -> bool {
     unsafe { vh_queue_modifier() != 0 }
 }
 type CachedTab = (Rc<str>, i32, u64, Option<Rc<crate::tabs::Group>>);
+fn content_matches(slot: &CachedTab, tab: &crate::Tab, flags: i32) -> bool {
+    slot.2 == tab.id && slot.1 == flags && Rc::ptr_eq(&slot.0, &tab.title)
+}
+fn group_matches(slot: &CachedTab, tab: &crate::Tab) -> bool {
+    match (&slot.3, &tab.group) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
 pub struct Shell {
     rendered_tab: Cell<Option<u64>>,
     header: Cell<u32>,
@@ -306,6 +322,7 @@ pub struct Shell {
     strip: Cell<Vec<CachedTab>>,
 }
 fn tab_flags(t: &crate::Tab) -> i32 {
+    let (save, duplicate) = t.link_actions();
     i32::from(t.reader.is_none() && t.sleep.asleep())
         | (i32::from(t.protected) << 1)
         | (i32::from(t.private) << 2)
@@ -319,11 +336,11 @@ fn tab_flags(t: &crate::Tab) -> i32 {
         | (i32::from(t.mix == crate::audio::Mix::Solo) << 15)
         | (i32::from(t.mix == crate::audio::Mix::Quiet) << 16)
         | (i32::from(!t.private && t.sound_controls()) << 17)
-        | (i32::from(t.can_duplicate()) << 18)
+        | (i32::from(duplicate) << 18)
         | (i32::from(t.pinned) << 19)
         | (i32::from(t.pane.is_some()) << 20)
         | (i32::from(t.game) << 21)
-        | (i32::from(t.can_save_link()) << 22)
+        | (i32::from(save) << 22)
         | (i32::from(t.can_pair()) << 23)
         | (i32::from(t.home()) << 11)
         | (i32::from(t.vpn.active()) << 12)
@@ -364,8 +381,17 @@ impl Shell {
         let Some(slot) = strip.get_mut(index) else {
             return false;
         };
-        let title =
-            (!Rc::ptr_eq(&slot.0, &tab.title) || slot.2 != tab.id).then(|| wide(&tab.title));
+        // A local update cannot move owners or change the native group layout.
+        if slot.2 != tab.id || !group_matches(slot, tab) {
+            self.strip.set(strip);
+            return false;
+        }
+        // vh_update_tab invalidates even when the event has no visible effect.
+        if content_matches(slot, tab, flags) {
+            self.strip.set(strip);
+            return true;
+        }
+        let title = (!Rc::ptr_eq(&slot.0, &tab.title)).then(|| wide(&tab.title));
         // SAFETY: null keeps the current title, otherwise borrowed until this call returns.
         if unsafe {
             vh_update_tab(
@@ -378,7 +404,10 @@ impl Shell {
         {
             return false;
         }
-        *slot = (tab.title.clone(), flags, tab.id, tab.group.clone());
+        if title.is_some() {
+            slot.0 = tab.title.clone();
+        }
+        slot.1 = flags;
         self.strip.set(strip);
         true
     }
@@ -418,6 +447,7 @@ impl Shell {
             }
         }
         strip.truncate(tabs.len());
+        let mut text = Vec::new();
         for (i, tab) in tabs.iter().enumerate() {
             let flags = tab_flags(tab);
             // Only a structural edit changes the ID in an existing slot.
@@ -432,20 +462,19 @@ impl Shell {
                 strip.swap(i, j);
             }
             let old = strip.get(i);
-            let group_changed = match (old.map(|v| v.3.as_ref()), tab.group.as_ref()) {
-                (Some(Some(a)), Some(b)) => !Rc::ptr_eq(a, b),
-                (Some(None), None) => false,
-                _ => true,
-            };
+            let group_changed = old.is_none_or(|slot| !group_matches(slot, tab));
             if group_changed {
                 let group = tab.group.as_deref();
-                let name = group.map(|g| wide(&g.name));
-                // SAFETY: the native copy finishes before name is released. ID 0 clears it.
+                let name = group.map_or(std::ptr::null(), |g| {
+                    write_wide(&mut text, &g.name);
+                    text.as_ptr()
+                });
+                // SAFETY: the native copy finishes before text is reused. ID 0 clears it.
                 if unsafe {
                     vh_group(
                         i as i32,
                         group.map_or(0, |g| g.id.into()),
-                        name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                        name,
                         group.map_or(0, |g| g.color.into()),
                         i32::from(group.is_some_and(|g| g.collapsed)),
                     )
@@ -454,27 +483,21 @@ impl Shell {
                     return Err("Falha ao atualizar o grupo");
                 }
             }
-            if old.is_some_and(|(title, last, id, _)| {
-                *id == tab.id && *last == flags && Rc::ptr_eq(title, &tab.title)
-            }) {
+            if old.is_some_and(|slot| content_matches(slot, tab, flags)) {
                 if group_changed {
                     strip[i].3 = tab.group.clone();
                 }
                 continue;
             }
             let replaced = old.is_none_or(|slot| slot.2 != tab.id);
-            let title = (replaced || old.is_some_and(|v| !Rc::ptr_eq(&v.0, &tab.title)))
-                .then(|| wide(&tab.title));
-            // SAFETY: null preserves an existing title for the same identity.
-            if unsafe {
-                vh_tab(
-                    i as i32,
-                    title.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
-                    flags,
-                    tab.id,
-                )
-            } == 0
-            {
+            let title = if replaced || old.is_some_and(|v| !Rc::ptr_eq(&v.0, &tab.title)) {
+                write_wide(&mut text, &tab.title);
+                text.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            // SAFETY: null keeps this tab's title. The shell copies text before reuse.
+            if unsafe { vh_tab(i as i32, title, flags, tab.id) } == 0 {
                 return Err("Falha ao atualizar o título da aba");
             }
             if replaced {
@@ -697,13 +720,17 @@ impl Shell {
                 return Err("Falha ao preparar o painel.");
             }
             if browser.panel == Panel::Downloads {
+                // vh_row copies all four strings before returning. Keep the
+                // buffers local to this frame, including in private windows.
+                let mut name = Vec::new();
+                let mut detail = Vec::new();
+                let mut primary = Vec::new();
+                let mut secondary = Vec::new();
                 browser.downloads.visit_rows(scope, |row| {
-                    let (name, detail, primary, secondary) = (
-                        wide(&row.name),
-                        wide(&row.detail),
-                        wide(row.primary),
-                        wide(row.secondary),
-                    );
+                    write_wide(&mut name, &row.name);
+                    write_wide(&mut detail, &row.detail);
+                    write_wide(&mut primary, row.primary);
+                    write_wide(&mut secondary, row.secondary);
                     if vh_row(&DownloadRow {
                         id: row.id,
                         name: name.as_ptr(),
@@ -883,6 +910,48 @@ impl Drop for Shell {
         crate::reader::hide();
         // SAFETY: unique owner; all native children are destroyed before parent.
         unsafe { vh_done() }
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn cached_strip_distinguishes_hidden_audio_from_visible_changes() {
+        let mut tab = crate::Tab::new(1, 0, true);
+        tab.title = "Janela 🪟".into();
+        let slot = (tab.title.clone(), tab_flags(&tab), tab.id, None);
+        tab.audio = true;
+        assert!(content_matches(&slot, &tab, tab_flags(&tab)));
+        assert!(group_matches(&slot, &tab));
+        tab.id += 1;
+        assert!(!content_matches(&slot, &tab, tab_flags(&tab)));
+        tab.id = slot.2;
+        tab.private = false;
+        assert!(!content_matches(&slot, &tab, tab_flags(&tab)));
+        tab.private = true;
+        tab.title = "Outro título".into();
+        assert!(!content_matches(&slot, &tab, tab_flags(&tab)));
+        tab.group = Some(crate::tabs::Group::new(1, "Equipe", 0, false).unwrap());
+        assert!(!group_matches(&slot, &tab));
+    }
+
+    #[test]
+    fn wide_buffer_replaces_previous_text_without_leaking_a_suffix() {
+        let mut buffer = wide("Primeira transferência 🪟");
+        let capacity = buffer.capacity();
+        for text in ["Ação 🚀", "", "fim\0ignorado", "Á"] {
+            write_wide(&mut buffer, text);
+            let expected = text.split('\0').next().unwrap();
+            assert!(
+                buffer
+                    .iter()
+                    .copied()
+                    .eq(expected.encode_utf16().chain([0]))
+            );
+            assert_eq!(buffer.capacity(), capacity);
+        }
     }
 }
 

@@ -318,6 +318,55 @@ impl<'a, 'f> NetworkRulesBuilder<'a, 'f> {
         self.add_filter_internal(filter, debug_data, list_id, builder);
     }
 
+    // Use the parsed filter, its real ID and the same token selection as a
+    // normal insertion. Never classify an input line by textual resemblance.
+    pub(crate) fn take_host(
+        &mut self,
+        filter: &NetworkFilter<'f>,
+    ) -> Option<(ShortHash, Hash, &'f str)> {
+        if filter.mask != super::atlas::mask()
+            || !filter.features_mask.is_empty()
+            || !matches!(filter.filter, super::network::FilterPart::Empty)
+            || filter.opt_domains.is_some()
+            || filter.opt_not_domains.is_some()
+            || filter.opt_to_domains.is_some()
+            || filter.opt_not_to_domains.is_some()
+            || filter.to_only_broad
+            || filter.modifier_option.is_some()
+            || filter.tag.is_some()
+            || filter.raw_line.is_some()
+        {
+            return None;
+        }
+        let std::borrow::Cow::Borrowed(host) = filter.hostname.as_ref()? else {
+            return None;
+        };
+        if !super::atlas::eligible(host) {
+            return None;
+        }
+        let list = &mut self.lists[NetworkFilterListId::Filters as usize];
+        if !matches!(
+            filter.get_tokens(&mut list.tokens_buffer),
+            FilterTokens::Other
+        ) {
+            return None;
+        }
+        let token = list
+            .token_frequencies
+            .select_least_used_token(list.tokens_buffer.as_slice());
+        list.token_frequencies.record_usage(token);
+        Some((to_short_hash(token), filter.get_id(), host))
+    }
+
+    pub(crate) fn finish_hosts(
+        &self,
+        mut hosts: Vec<(ShortHash, Hash, &'f str)>,
+    ) -> super::atlas::HostIndex {
+        // A later list may cancel a rule that was already seen.
+        hosts.retain(|(_, id, _)| !self.bad_filter_ids.contains(id));
+        super::atlas::HostIndex::build(hosts)
+    }
+
     fn add_filter_internal(
         &mut self,
         network_filter: NetworkFilter<'f>,

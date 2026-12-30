@@ -26,6 +26,7 @@ mod security;
 mod session;
 mod shields;
 mod site_controls;
+mod site_visual;
 mod snapshot;
 mod split;
 mod standby;
@@ -185,6 +186,8 @@ struct Tab {
 }
 impl Tab {
     fn new(id: u64, now: u64, private: bool) -> Self {
+        let page = Rc::new(shields::Page::default());
+        page.visual.set(site_visual::Modes::initial(private));
         Self {
             id,
             pinned: false,
@@ -209,7 +212,7 @@ impl Tab {
             vpn: vpn::Route::Direct,
             muted: false,
             mix: audio::Mix::Normal,
-            page: Rc::default(),
+            page,
             workers: false,
             awaiting_rules: false,
             awaiting_profile: false,
@@ -277,6 +280,9 @@ impl Tab {
     fn can_sleep(&self, selected: bool) -> bool {
         !self.visible && self.can_idle(selected)
     }
+    fn may_release(&self) -> bool {
+        self.sleep.asleep() && self.probe.as_ref().is_some_and(cold::Probe::approved)
+    }
     // Apply only to ordinary first visits. Eligibility for suspension is
     // checked separately, including audio, split view and active transfers.
     fn brief_visit(&self) -> bool {
@@ -320,10 +326,19 @@ impl Tab {
             && policy::eligible(selected, self.protected, self.audio)
     }
     fn can_time_return(&self) -> bool {
+        !self.standby.reduced() && self.can_leave_for_return()
+    }
+    // LOW is a valid source for the deferred handoff, never a destination.
+    // A failed restoration must still prevent the optimization.
+    fn can_leave_for_return(&self) -> bool {
         !self.private
             && !self.awaiting_profile
             && !self.awaiting_rules
-            && self.can_idle(false)
+            && !matches!(self.standby, standby::Standby::RestoreFailed)
+            && self.view.is_some()
+            && self.reader.is_none()
+            && !self.loading
+            && self.controller_available(false)
             && self.page.has_document()
     }
     fn load(&mut self, target: &str) -> Result<()> {
@@ -357,6 +372,7 @@ impl Tab {
             self.sleep = if web::suspend(v, self.id).is_ok() {
                 Sleep::Pending
             } else {
+                self.probe = None;
                 Sleep::Refused
             };
         }
@@ -396,7 +412,7 @@ struct Browser {
     panel: Panel,
     progress_at: Option<Instant>,
     ctx: WebContext,
-    buffer_queue: std::cell::OnceCell<bool>,
+    graphics: std::cell::OnceCell<gaming::Graphics>,
     shell: native::Shell,
     window: Window,
     active: usize,
@@ -414,7 +430,7 @@ struct Browser {
     mode: Mode,
     private_default: shields::PrivateLevel,
     restore_tabs: bool,
-    closed: Vec<session::Entry<String>>,
+    closed: Vec<session::Closed>,
     session_dir: Option<std::path::PathBuf>,
     sleep_candidates: Vec<policy::Candidate>,
     connecting: bool,
@@ -656,23 +672,33 @@ impl Browser {
             return Ok(());
         }
         let previous = self.active;
-        let resume = previous != index
+        let switching = previous != index
             && self.tabs[index].sleep.asleep()
-            && standby::recent_switch(self.start.elapsed(), self.tabs[index].hidden_at)
             && self.tabs[index].can_time_return()
             && self.current().visible
-            && self.current().can_time_return()
+            && self.current().can_leave_for_return()
             && self.panel == Panel::Page
             && !self.shell.locked()
             && self.minimized.is_none()
             && matches!(self.mode, Mode::Economy);
+        // foreground records the new visit. Read the previous one first.
+        let resume = switching
+            && standby::recent_switch(
+                self.start.elapsed(),
+                self.tabs[index].hidden_at,
+                self.focused_since.is_none()
+                    && matches!(self.current().standby, standby::Standby::Low),
+                self.tabs[index].brief_visit(),
+            );
         self.foreground(index)?;
         // Only a committed selection starts the renderer. The next HWND
         // stays hidden until the address, bounds and previous view are ready.
         // Resume is optional: IsVisible still wakes it on a failed call.
-        let started = resume && self.tabs[index].wake().is_ok();
+        if resume {
+            let _ = self.tabs[index].wake();
+        }
         let result = self.activate();
-        if result.is_err() && started && !self.tabs[index].visible {
+        if result.is_err() && switching && !self.tabs[index].visible {
             // Do not strand an invisible, awake controller as the selected
             // page if native layout failed. Restore the last live document.
             self.foreground(previous)?;
@@ -705,7 +731,6 @@ impl Browser {
             }
             let defer_restore = matches!(from.standby, standby::Standby::Low)
                 && to.sleep.asleep()
-                && standby::recent_switch(at, to.hidden_at)
                 && to.can_time_return();
             self.record_focus(now);
             // Don't block presentation of the next document on an outgoing
@@ -899,7 +924,9 @@ impl Browser {
         tab.route = None;
         tab.session = None;
         let level = tab.page.private_level();
+        let visual = tab.page.visual.get();
         tab.page = Rc::default();
+        tab.page.visual.set(visual);
         tab.page.set_private_level(level);
         tab.bounds = None;
         tab.visible = false;
@@ -1093,8 +1120,11 @@ impl Browser {
             // WebView2 selects the compositor once for the shared environment.
             // Keep isolated sessions and the runtime fallback on their defaults.
             let graphics;
-            let args = if shared.is_none() && !isolated && self.use_buffer_queue() {
-                graphics = format!("{args} --enable-features=BufferQueue");
+            let args = if shared.is_none()
+                && !isolated
+                && let Some(option) = self.graphics().arguments()
+            {
+                graphics = format!("{args} {option}");
                 &graphics
             } else {
                 args
@@ -1211,6 +1241,9 @@ impl Browser {
             95 => return self.release_suspended_menu(),
             100 => return self.game_menu(self.active),
             101 => return self.work_menu(self.active),
+            108 if matches!(self.panel, Panel::Page | Panel::Settings) => {
+                return self.visual_menu();
+            }
             #[cfg(not(feature = "dev-mcp"))]
             104 => {
                 if let Some(update) = &mut self.update.notice {
@@ -1516,6 +1549,7 @@ impl Browser {
                 fresh.volume = tab.volume;
                 fresh.volume_origin = tab.volume_origin.take();
                 fresh.page.set_private_level(tab.page.private_level());
+                fresh.page.visual.set(tab.page.visual.get());
                 self.next_id += 1;
                 fresh.protected = tab.protected;
                 fresh.group = tab.group.take();
@@ -1795,7 +1829,14 @@ impl Browser {
             Msg::Suspended(_, ok) if t.sleep.pending() => {
                 let wake = t.sleep == Sleep::WakeRequested
                     || (t.reader.is_none() && !t.can_sleep(selected && !external));
-                t.sleep = if ok { Sleep::Sleeping } else { Sleep::Refused };
+                t.sleep = if ok {
+                    Sleep::Sleeping
+                } else {
+                    // No release can follow a rejected suspension. Invalidate
+                    // even a late probe result for this document.
+                    t.probe = None;
+                    Sleep::Refused
+                };
                 if wake {
                     t.wake()?
                 }
@@ -1982,8 +2023,8 @@ impl Browser {
                 ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(40))
             };
         }
-        let (tabs, settled) = self.tab_deadline(native::Shell::pressure);
-        let standby = self.standby_deadline(settled);
+        let (tabs, settled, group) = self.tab_deadline(native::Shell::pressure);
+        let standby = self.standby_deadline(settled, group);
         let mut deadline = self
             .progress_at
             .into_iter()
@@ -2013,7 +2054,7 @@ impl Browser {
     fn tab_deadline(
         &mut self,
         under_pressure: impl FnOnce(&native::Shell) -> bool,
-    ) -> (ControlFlow, bool) {
+    ) -> (ControlFlow, bool, bool) {
         let elapsed = self.start.elapsed();
         let now = elapsed.as_secs();
         let state = if let Some(start) = self.minimized {
@@ -2040,14 +2081,29 @@ impl Browser {
         let mut burst = policy::Burst::default();
         let mut controllers = 0;
         let detect_burst = !gaming && matches!(self.mode, Mode::Economy) && self.tabs.len() >= 4;
+        // VectraCompasso: reuse this pass for the standby hint. Count only
+        // confirmed, still eligible ordinary pages, never pending requests.
+        let count_group = self.focused_since.is_none()
+            && matches!(self.mode, Mode::Economy)
+            && self.tabs.len() > cold::SETTLED
+            && self.tabs.get(self.active).is_some_and(|t| {
+                matches!(
+                    t.standby,
+                    standby::Standby::Normal | standby::Standby::Waiting(_)
+                )
+            });
+        let mut quiet = 0;
         let mut may_release = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            controllers += usize::from(tab.view.is_some());
+            if tab.view.is_none() {
+                continue;
+            }
+            controllers += 1;
             if tab.reader.is_some() {
                 tab.suspend_covered_site();
                 continue;
             }
-            if tab.view.is_some() && !tab.url.is_empty() {
+            if !tab.url.is_empty() {
                 pages[usize::from(tab.private)] += 1;
             }
             if (external || (index != self.active && tab.standby.reduced()))
@@ -2056,37 +2112,44 @@ impl Browser {
                 next = next.min(at);
                 continue;
             }
-            may_release |= tab.sleep.asleep() && tab.probe.is_some();
-            // Keep suspended members in the cohort. The first successful
-            // suspension must not undo the deadline for the remaining tabs.
-            if tab.sleep != Sleep::Awake
-                && !(detect_burst && matches!(tab.sleep, Sleep::Pending | Sleep::Sleeping))
-            {
-                continue;
-            }
-            if !tab.can_sleep(index == self.active && !external) {
-                continue;
-            }
-            if detect_burst && tab.brief_visit() {
-                burst.observe(elapsed, tab.hidden_at, tab.sleep.asleep());
-            }
-            if tab.sleep == Sleep::Awake {
-                if gaming {
-                    let due = gaming::sleep_at(tab.idle_since(), external);
-                    if due <= elapsed {
-                        tab.request_sleep(index != self.active);
-                    } else {
-                        next = next.min(due);
-                    }
-                    continue;
+            may_release = may_release || tab.may_release();
+            let selected = index == self.active && !external;
+            if tab.sleep != Sleep::Awake {
+                let counted = count_group
+                    && quiet < cold::SETTLED
+                    && !selected
+                    && !tab.private
+                    && tab.sleep.asleep()
+                    && tab.can_sleep(false);
+                quiet += usize::from(counted);
+                if detect_burst && matches!(tab.sleep, Sleep::Pending | Sleep::Sleeping) {
+                    burst.observe(elapsed, tab.hidden_at, tab.sleep.asleep(), || {
+                        (counted || tab.can_sleep(selected)) && tab.brief_visit()
+                    });
                 }
-                candidates.push(policy::Candidate {
-                    index,
-                    score: tab.usage.score(now),
-                    hidden_at: tab.hidden_at,
-                    private: tab.private,
-                });
+                continue;
             }
+            if !tab.can_sleep(selected) {
+                continue;
+            }
+            if gaming {
+                let due = gaming::sleep_at(tab.idle_since(), external);
+                if due <= elapsed {
+                    tab.request_sleep(index != self.active);
+                } else {
+                    next = next.min(due);
+                }
+                continue;
+            }
+            if detect_burst {
+                burst.observe(elapsed, tab.hidden_at, false, || tab.brief_visit());
+            }
+            candidates.push(policy::Candidate {
+                index,
+                score: tab.usage.score(now),
+                hidden_at: tab.hidden_at,
+                private: tab.private,
+            });
         }
         let pressure = !candidates.is_empty() && under_pressure(&self.shell);
         if pressure {
@@ -2102,19 +2165,33 @@ impl Browser {
                 }
             }
         }
+        // Share the remaining settling window across a confirmed burst.
+        // Re-evaluate in the existing event pass. Never assume a pending
+        // suspension will succeed or advance the reserved page before it.
+        let away = self.unfocused_since.is_some();
+        let can_finish = burst.active()
+            && away
+            && self.tabs.get(self.active).is_some_and(|t| {
+                t.visible && t.view.is_some() && t.reader.is_none() && !t.private && !t.loading
+            });
+        let tail_delay = burst.tail_delay(controllers, can_finish);
+        let finish_pair = can_finish && burst.last_pair(controllers, candidates.len(), away);
+        let mut budgets = self.mode.budgets(state, pressure, pages);
         for (i, rank) in self.mode.ranked(candidates) {
             let tab = &mut self.tabs[i];
-            let pool = usize::from(tab.private);
-            let budget = self
-                .mode
-                .sleep_budget(state, rank, pressure, pages[pool], &tab.usage);
-            let expected = tab.idle_pattern(&self.alternation, rank, pages[pool]);
-            let budget =
-                if detect_burst && expected == policy::ReturnTime::Unknown && tab.brief_visit() {
-                    burst.cap(budget, rank, self.unfocused_since.is_some())
-                } else {
-                    budget
-                };
+            let mut budget = budgets(tab.private, rank, &tab.usage);
+            let expected =
+                tab.idle_pattern(&self.alternation, rank, pages[usize::from(tab.private)]);
+            let capped = if let Some(delay) = tail_delay {
+                budget.min(delay)
+            } else if finish_pair && rank > 0 {
+                budget.min(Duration::from_millis(250))
+            } else {
+                burst.cap(budget, rank, away)
+            };
+            if capped < budget && expected == policy::ReturnTime::Unknown && tab.brief_visit() {
+                budget = capped;
+            }
             let due = self
                 .mode
                 .sleep_at(tab.idle_since(), budget, expected, self.unfocused_since);
@@ -2124,8 +2201,8 @@ impl Browser {
                 next = next.min(due)
             }
         }
-        // Every automatic release needs a suspended, inspected page. Both
-        // the probe reply and TrySuspend completion re-enter this scheduler.
+        // Every automatic release needs a suspended, approved page. Both
+        // a positive probe reply and TrySuspend completion re-enter here.
         self.cold_wakeup = if may_release {
             self.cold_deadline()
         } else {
@@ -2139,7 +2216,7 @@ impl Browser {
         } else {
             ControlFlow::WaitUntil(self.start + next)
         };
-        (flow, burst.settled(controllers))
+        (flow, burst.settled(controllers), quiet >= cold::SETTLED)
     }
 }
 fn storage() -> Result<std::path::PathBuf> {
@@ -2159,6 +2236,8 @@ fn run() -> Result<()> {
     };
     #[cfg(not(feature = "dev-mcp"))]
     security::initialize(&base);
+    #[cfg(not(feature = "dev-mcp"))]
+    site_visual::initialize(&base);
     #[cfg(feature = "dev-mcp")]
     let ai = mcp::ai_origin()?.is_some();
     #[cfg(feature = "dev-mcp")]
@@ -2191,8 +2270,11 @@ fn run() -> Result<()> {
         .with_background_color((17, 22, 35, 255))
         .with_visible(false)
         .with_focused(!cfg!(feature = "dev-mcp"))
-        .with_focusable(!cfg!(feature = "dev-mcp"))
-        .build(&events)?;
+        .with_focusable(!cfg!(feature = "dev-mcp"));
+    // Keep the normal bounds for Restore and leave site windows and tests unchanged.
+    #[cfg(not(feature = "dev-mcp"))]
+    let window = window.with_maximized(site.is_none());
+    let window = window.build(&events)?;
     #[cfg(feature = "dev-mcp")]
     let test = selftest::Run::from_args()?;
     #[cfg(feature = "dev-mcp")]
@@ -2232,7 +2314,7 @@ fn run() -> Result<()> {
         panel: Panel::Page,
         progress_at: None,
         ctx: WebContext::new(Some(dir)),
-        buffer_queue: std::cell::OnceCell::new(),
+        graphics: std::cell::OnceCell::new(),
         shell,
         window,
         active: 0,

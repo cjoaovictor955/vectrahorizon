@@ -327,10 +327,15 @@ struct Editor
                                             : hot           ? .14f
                                             : id == Dismiss ? 0.f
                                                             : .067f);
-        a.box(1, 1, w - 2, h - 2, 10, down ? mix(fill, accent, .3f) : fill,
-              focus     ? art::white
-              : checked ? accent
-                        : 0);
+        // Keep the focus ring separate from the selection border and the bright Apply fill.
+        if (focus)
+        {
+            a.box(0, 0, w, h, 11, art::white);
+            a.box(2, 2, w - 4, h - 4, 9, bg);
+        }
+        const float inset = focus ? 4.f : 1.f;
+        a.box(inset, inset, w - 2 * inset, h - 2 * inset, 11 - inset,
+              down ? mix(fill, accent, .3f) : fill, checked ? accent : 0);
         if (id == Dismiss)
         {
             a.line(13, 13, 23, 23, art::white);
@@ -369,7 +374,7 @@ struct Editor
                     a.line(33, 38, 75, 38, accent, 1.5f);
             }
             if (checked && !indicator)
-                a.box(w / 2 - 11, h - 5, 22, 3, 1.5f, accent);
+                a.box(w / 2 - 11, h - inset - 4, 22, 3, 1.5f, accent);
         }
     }
 
@@ -385,10 +390,15 @@ struct Editor
         Canvas a(draw.hdc, dpi);
         a.g.Clear(bg);
         if (item == GetFocus())
-            a.box(1, 1, w - 2, 2 * y - 2, 8, bg, art::white);
-        a.line(11, y, w - 11, y, art::Horizon::mix(bg, art::white, .23f), 5);
+        {
+            a.box(0, 0, w, 2 * y, 9, art::white);
+            a.box(2, 2, w - 4, 2 * y - 4, 7, bg);
+        }
+        a.line(11, y, w - 11, y, art::Horizon::mix(bg, art::white, .38f), 5);
         a.line(11, y, x, y, accent, 5);
-        a.dot(x, y, item == hover ? 10.f : 9.f, accent);
+        const float radius = item == hover ? 10.f : 9.f;
+        a.dot(x, y, radius + 1, bg);
+        a.dot(x, y, radius, accent);
         a.dot(x, y, 4, bg);
     }
 };

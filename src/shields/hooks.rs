@@ -21,6 +21,7 @@ const LATE_DELAY: Duration = Duration::from_millis(1200);
 
 #[derive(Default)]
 pub struct Page {
+    pub(crate) visual: Cell<crate::site_visual::Modes>,
     pub(crate) icon: crate::favicon::Icon,
     pub(crate) navigation: crate::web::Navigation,
     initial_get: Cell<bool>,
@@ -84,6 +85,9 @@ impl Page {
     }
     pub(crate) fn error_page(&self) -> bool {
         self.error_page.get()
+    }
+    pub(crate) fn navigation_count(&self) -> u32 {
+        self.navigations.get()
     }
     pub fn has_document(&self) -> bool {
         // SourceChanged also fires for WebView2's own error pages. Keep the
@@ -155,9 +159,7 @@ impl Page {
         true
     }
     pub fn commit(&self, url: &str) {
-        if address::allowed(url)
-            && let Ok(doc) = Url::parse(url)
-        {
+        if let Ok(doc) = address::web_url(url) {
             let origin = doc.origin().ascii_serialization();
             if self.source.borrow().as_str() != origin {
                 self.source.replace(PageOrigin::new(origin));
@@ -456,10 +458,15 @@ impl Service {
             let rules = Rc::clone(&self.active);
             core.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
                 &DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(core) = sender
-                        && !page.paused()
-                    {
-                        cosmetics(&core, &page, &rules, false)?
+                    if let Some(core) = sender {
+                        let modes = page.visual.get();
+                        if modes.enabled() && page.has_document() {
+                            // Styling is optional. Never skip protection if the view is closing.
+                            let _ = modes.on_document(&core);
+                        }
+                        if !page.paused() {
+                            cosmetics(&core, &page, &rules, false)?
+                        }
                     }
                     Ok(())
                 })),

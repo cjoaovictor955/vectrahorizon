@@ -8,7 +8,7 @@
   if (percent === 100) return;
 
   const routed = new WeakSet();
-  const reduced = new WeakMap();
+  let reduced, owned;
   let factor = 1;
   let attached = false;
   let context, gain, resuming;
@@ -24,6 +24,27 @@
       (media.crossOrigin !== null && /^https?:$/.test(url.protocol));
   }
 
+  function releaseUnused() {
+    if (!context || attached || (resuming && factor > 1)) return;
+    context.close();
+    context = gain = resuming = undefined;
+  }
+
+  function resume() {
+    if (resuming) return;
+    const pending = context;
+    resuming = context.resume().then(() => {
+      if (pending !== context) return;
+      resuming = null;
+      if (factor > 1 && context.state === "running") scan();
+      else releaseUnused();
+    }, () => {
+      if (pending !== context) return;
+      resuming = null;
+      releaseUnused();
+    });
+  }
+
   function connect(media) {
     if (!context) {
       context = new AudioContext();
@@ -33,55 +54,73 @@
     }
     // Never take over playback while autoplay policy blocks this context.
     if (context.state !== "running") {
-      if (!resuming) {
-        resuming = context.resume().then(() => {
-          resuming = null;
-          if (factor > 1 && context?.state === "running") scan();
-        }, () => { resuming = null; });
-      }
+      resume();
       return;
     }
-    context.createMediaElementSource(media).connect(gain);
+    let source;
+    try {
+      source = context.createMediaElementSource(media);
+    } catch (error) {
+      // An element already routed by the player cannot have a second source.
+      if (error.name !== "InvalidStateError") throw error;
+      (owned ??= new WeakSet()).add(media);
+      return;
+    }
+    source.connect(gain);
     routed.add(media);
     attached = true;
   }
 
   function adjust(media) {
-    if (!(media instanceof HTMLMediaElement) || routed.has(media)) return;
+    if (!(media instanceof HTMLMediaElement)) return;
+    if (routed.has(media)) {
+      if (factor !== 1 && context.state === "suspended" && !media.paused) resume();
+      return;
+    }
     // Preserve the player's own level, including changes since our last edit.
-    const previous = reduced.get(media);
-    const base = previous?.applied === media.volume ? previous.base : media.volume;
-    const applied = base * Math.min(factor, 1);
-    if (media.volume !== applied) media.volume = applied;
-    if (factor < 1) reduced.set(media, {base, applied});
-    else reduced.delete(media);
-    if (factor > 1 && boostable(media)) {
+    const previous = reduced?.get(media);
+    if (factor < 1 || previous) {
+      const volume = media.volume;
+      const base = previous?.applied === volume ? previous.base : volume;
+      const applied = base * Math.min(factor, 1);
+      if (volume !== applied) media.volume = applied;
+      if (factor < 1) reduced.set(media, {base, applied});
+      else reduced.delete(media);
+    }
+    if (factor > 1 && !owned?.has(media) && boostable(media)) {
       try {
         connect(media);
       } catch (error) {
-        // Players already using their own source node cannot be rerouted.
-        if (error.name !== "InvalidStateError") console.warn("Web Audio", error.name);
+        console.warn("Web Audio", error.name);
       }
     }
   }
 
   function scan() {
     for (const media of document.querySelectorAll("audio,video")) adjust(media);
+    releaseUnused();
   }
-  function changed(event) { adjust(event.target); }
+  function changed(event) {
+    adjust(event.target);
+    releaseUnused();
+  }
   function reset() { set(100); }
   function set(value) {
     if (!Number.isInteger(value) || value < 0 || value > 500) return;
     factor = value / 100;
+    if (factor < 1) reduced ??= new WeakMap();
     // A previously routed element needs the live graph even at unity gain.
     if (gain) gain.gain.value = factor;
     if (factor === 1) {
       for (const type of events) document.removeEventListener(type, changed, true);
       window.removeEventListener("pagehide", reset);
       if (!attached) {
-        context?.close();
+        releaseUnused();
         delete window[key];
       }
+      // Boost alone only touched the shared gain. A prior reduction may
+      // still need undoing, even on a player reinserted since the boost.
+      if (!reduced) return;
     } else {
       for (const type of events) document.addEventListener(type, changed, true);
       window.addEventListener("pagehide", reset);

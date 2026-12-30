@@ -12,6 +12,11 @@ use windows::{
 
 pub(super) type Draw<T = ()> = Result<T, ()>;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCRIPT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
@@ -51,22 +56,30 @@ pub(super) struct LineFitter<'a> {
     text: &'a [u16],
     widths: &'a mut Vec<i32>,
     start: usize,
-    direct: bool,
+    pub(super) direct: bool,
 }
 
 impl<'a> LineFitter<'a> {
-    pub fn new(text: &'a [u16], widths: &'a mut Vec<i32>) -> Self {
+    pub fn new(text: &'a [u16], widths: &'a mut Vec<i32>, resume_direct: Option<bool>) -> Self {
         widths.clear();
-        // Contextual shaping can change advances when a line starts inside a
-        // string. Only reuse offsets for runs Windows classifies as simple.
-        // SAFETY: text is a valid UTF-16 block bounded to 384 Ki units.
-        let direct = text.len() < 96 || unsafe { ScriptIsComplex(text, SIC_COMPLEX) != S_FALSE };
         Self {
             text,
             widths,
             start: 0,
-            direct,
+            direct: resume_direct.unwrap_or_else(|| Self::needs_direct_measurement(text)),
         }
+    }
+
+    // Contextual shaping can change advances when a line starts inside a
+    // string. Only reuse offsets for runs Windows classifies as simple.
+    fn needs_direct_measurement(text: &[u16]) -> bool {
+        if text.len() < 96 {
+            return true;
+        }
+        #[cfg(test)]
+        SCRIPT_CHECKS.set(SCRIPT_CHECKS.get() + 1);
+        // SAFETY: text is a valid UTF-16 block bounded to 384 Ki units.
+        unsafe { ScriptIsComplex(text, SIC_COMPLEX) != S_FALSE }
     }
 
     pub fn fit(&mut self, c: &mut Canvas, pos: usize, width: i32) -> Draw<usize> {
@@ -439,7 +452,7 @@ mod tests {
                 ("a\u{301} e\u{308} ffi e\u{301}a\u{305}⚡︎🇧🇷 vô e ß ", 12),
             ] {
                 let units: Vec<_> = text.repeat(repeats).encode_utf16().collect();
-                let mut fit = LineFitter::new(&units, &mut widths);
+                let mut fit = LineFitter::new(&units, &mut widths, None);
                 let mut pos = 0;
                 while pos < units.len() {
                     let rem = &units[pos..];

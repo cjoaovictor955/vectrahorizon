@@ -205,7 +205,7 @@ where
 }
 
 // ||pattern|
-fn check_pattern_hostname_right_anchor_filter<'a, FiltersIter>(
+pub(super) fn check_pattern_hostname_right_anchor_filter<'a, FiltersIter>(
     mask: NetworkFilterMask,
     filters: FiltersIter,
     hostname: Option<&'a str>,

@@ -2,36 +2,36 @@
 
 ## O que é verificável
 
-A [versão 1.8.1](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.8.1/VectraHorizon-1.8.1-x64.msi) tem 3.510.272 bytes. Seu SHA-256 é `47D683EFD39850398455276ADC6DD31D0613BA1EF3130A1F60C82ED29C49D1F1`.
+A [versão 1.9.0](https://github.com/cjoaovictor955/vectrahorizon-updates/releases/download/v1.9.0/VectraHorizon-1.9.0-x64.msi) tem 3.616.768 bytes. Seu SHA-256 é `0AB57EAFF7E0BB94A755EDE90FEFF3073F8193635D8891EF89E273757AC5E2B0`.
 
-O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [manifesto da 1.8.1](distribuicao/1.8.1.vhu) com a [chave pública](src/update-key.blob) que o [atualizador incorpora](src/updates.rs) e verifica a assinatura Authenticode do MSI. O certificado de assinatura do MSI tem impressão SHA-256 `24A5109461D971A27BF78A24920EE5D8FCED186A2A032EE8543B9847D5742967`. A verificação local admite a raiz autoassinada esperada, sem alterar a confiança do sistema.
+O [verificador](tools/conferir_release.ps1) exige o arquivo exato, confere o [manifesto da 1.9.0](distribuicao/1.9.0.vhu) com a [chave pública](src/update-key.blob) que o [atualizador incorpora](src/updates.rs) e verifica a assinatura Authenticode do MSI. O certificado de assinatura do MSI tem impressão SHA-256 `24A5109461D971A27BF78A24920EE5D8FCED186A2A032EE8543B9847D5742967`. A verificação local admite a raiz autoassinada esperada, sem alterar a confiança do sistema.
 
 O verificador web calcula o hash no seu dispositivo e valida o manifesto do canal atual. O PowerShell verifica também o certificado do Windows. Confira o código e compare a chave com uma cópia que você já conheça. Se o mesmo servidor fornecer o arquivo e o verificador, o resultado depende também da confiança nesse servidor.
 
 Esses controles detectam alterações do arquivo. Não certificam a identidade civil do autor, a ausência de falhas ou a correspondência integral entre o código atual e o instalador publicado. Os testes do GitHub executam o código da revisão indicada. Você pode revisar o código e compilar sua própria cópia.
 
-## Testes da 1.8.1
+## Testes da 1.9.0
 
-Na [revisão publicada](https://github.com/cjoaovictor955/vectrahorizon/tree/v1.8.1), os testes locais terminaram sem falhas ou casos ignorados.
+Na [revisão publicada](https://github.com/cjoaovictor955/vectrahorizon/tree/v1.9.0), os testes locais terminaram sem falhas ou casos ignorados.
 
 | Suíte | Aprovados |
 |---|---:|
-| Rust em produção | 261 |
-| Rust com todas as funcionalidades | 255 |
-| JavaScript e WebAssembly | 25 |
+| Rust em produção | 317 |
+| Rust com todas as funcionalidades | 315 |
+| JavaScript e WebAssembly | 60 |
 
-As duas configurações Rust compartilham casos. São 541 execuções, com repetições. A validação local incluiu o verificador do PowerShell e o do site. Ambos aceitaram o MSI original e rejeitaram uma cópia com um byte alterado. A [execução no GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions/runs/51973397266) registra as verificações do Windows e do pacote.
+As duas configurações Rust compartilham casos. São 692 execuções, com repetições. A validação local incluiu o verificador do PowerShell e o do site. Ambos aceitaram o MSI original e rejeitaram uma cópia com um byte alterado. Veja as [execuções do GitHub Actions](https://github.com/cjoaovictor955/vectrahorizon/actions/workflows/verificar.yml) para acompanhar a verificação independente do Windows e do pacote.
 
 ## Comparação local da 1.7.2
 
-**Registro histórico.** Esta comparação de seções do executável vale apenas para a 1.7.2. Ela não foi repetida para a 1.8.1.
+**Registro histórico.** Esta comparação de seções do executável vale apenas para a 1.7.2. Ela não foi repetida para a 1.9.0.
 
 Em 23/12/2026, uma compilação limpa com Rust 1.100.1, MSVC x64 e o canal oficial foi comparada ao executável instalado pelo MSI. O código de produção corresponde à [primeira publicação das fontes](https://github.com/cjoaovictor955/vectrahorizon/tree/c6f458c5621f9d56bcb687ce5d359c4162213a9b). A correção posterior em `src/updates.rs` afeta apenas um teste compilado com `cfg(test)`.
 
 | Seção | Bytes comparados | Bytes diferentes |
 |---|---:|---:|
 | `.text` | 6.430.208 | 0 |
-| `.rdata` | 2.558.464 | 25 |
+| `.rdata` | 2.558.464 | 60 |
 | `.data` | 28.672 | 8 |
 | `.pdata` | 310.784 | 0 |
 | `.rsrc` | 31.744 | 0 |
@@ -68,7 +68,7 @@ O WebView2 e os recursos de proteção do Windows podem fazer conexões própria
 Para um erro sem dados sensíveis, [abra uma issue](https://github.com/cjoaovictor955/vectrahorizon/issues). Informe versão, passos mínimos e resultado esperado. Não publique dados de perfil, endereços privados, cookies, chaves ou detalhes que exponham outras pessoas.
 
 
-## Limites da proteção na 1.8.1
+## Limites da proteção na 1.9.0
 
 O navegador recusa endereços HTTP e HTTPS com identificação ambígua do servidor. Ao salvar ou restaurar abas e ao registrar abas recém-fechadas, descarta links com parâmetros conhecidos como `access_token`, `id_token` ou `code` acompanhado de `state`. Isso não cobre segredos arbitrários, favoritos salvos manualmente, cookies do site ou registros anteriores. A classificação do nome do download não examina o conteúdo. Mantenha o antivírus e o WebView2 atualizados.
 

@@ -61,6 +61,7 @@ struct Frame {
 #[derive(Debug)]
 enum Response {
     State(Value),
+    Status(Box<BrowserStatus>),
     Image(Frame),
 }
 #[derive(Debug)]
@@ -169,6 +170,167 @@ pub(super) fn finish_selection(b: &mut Browser) {
     }
 }
 
+fn visual_modes(args: &Value, url: &str) -> Outcome<crate::site_visual::Modes> {
+    if !address::allowed(url) {
+        return Err("O visual exige uma página HTTP ou HTTPS.".into());
+    }
+    let modern = args["modern"]
+        .as_bool()
+        .ok_or("modern precisa ser booleano")?;
+    let dark = args["dark"].as_bool().ok_or("dark precisa ser booleano")?;
+    if args.as_object().is_none_or(|fields| fields.len() != 3) {
+        return Err("Informe apenas action, modern e dark.".into());
+    }
+    use crate::site_visual::{Modern, Modes};
+    Ok(Modes {
+        modern: if modern {
+            Modern::Automatic
+        } else {
+            Modern::Off
+        },
+        dark,
+    })
+}
+
+// Only values owned by the response or static labels may cross to the
+// protocol thread. Avoid building and copying a map for every tab in the UI.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabStatus {
+    index: usize,
+    title: String,
+    selected: bool,
+    loading: bool,
+    error_page: bool,
+    interrupted: bool,
+    parked: bool,
+    web_visible: bool,
+    modern: bool,
+    dark: bool,
+    engine: &'static str,
+    blocks: usize,
+    reader_error: Option<&'static str>,
+    web_dns: Option<&'static str>,
+    web_dns_connections: Option<[u32; 2]>,
+    blocked: u32,
+    protected: bool,
+    audio: bool,
+    state: &'static str,
+}
+
+impl TabStatus {
+    fn capture(index: usize, t: &crate::Tab, active: usize) -> Self {
+        let visual = t.page.visual.get();
+        let engine = if t.interrupted {
+            "interrupted"
+        } else if t.reader.is_some() {
+            "reader"
+        } else if t.view.is_some() {
+            "webview2"
+        } else if t.awaiting_profile {
+            "waiting"
+        } else if t.queued.is_some() {
+            "queued"
+        } else if t.parked.is_some() {
+            "parked"
+        } else {
+            "home"
+        };
+        Self {
+            index,
+            title: t.title.to_string(),
+            selected: index == active,
+            loading: t.loading,
+            error_page: t.page.error_page() || t.interrupted,
+            interrupted: t.interrupted,
+            parked: t.parked.is_some(),
+            web_visible: t.visible,
+            modern: visual.modern != crate::site_visual::Modern::Off,
+            dark: visual.dark,
+            engine,
+            blocks: t.reader.as_ref().map_or(0, |r| r.blocks()),
+            reader_error: t.reader.as_ref().and_then(|r| r.error()),
+            web_dns: t
+                .route
+                .as_ref()
+                .and_then(|r| r.provider())
+                .map(|p| p.label()),
+            web_dns_connections: t.route.as_ref().map(|r| r.counters()),
+            blocked: t.blocked(),
+            protected: t.protected,
+            audio: t.audio,
+            state: match t.sleep {
+                Sleep::Sleeping => "sleeping",
+                Sleep::Awake => "awake",
+                Sleep::Pending | Sleep::WakeRequested => "pending",
+                Sleep::Refused => "refused",
+            },
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserStatus {
+    tabs: Vec<TabStatus>,
+    mode: &'static str,
+    lists: usize,
+    downloads: usize,
+    prefers_reading: Option<bool>,
+    standby: bool,
+    recovery: Option<(u64, bool)>,
+    game: bool,
+    external_game: bool,
+    minimized: bool,
+    downloads_open: bool,
+    memory_low: Option<bool>,
+    reader_paint_us: Option<u64>,
+    reader_layout_pending: bool,
+    dns: Option<&'static str>,
+    dns_pending: bool,
+    windows_readable: bool,
+}
+
+impl BrowserStatus {
+    fn capture(b: &Browser) -> Self {
+        let current = b.current();
+        Self {
+            tabs: b
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| TabStatus::capture(i, t, b.active))
+                .collect(),
+            mode: match b.mode {
+                Mode::Adaptive => "adaptive",
+                Mode::Economy => "economy",
+                Mode::Fast => "fast",
+            },
+            lists: b.filters.count(),
+            downloads: b.downloads.count(None),
+            prefers_reading: b.reading_choice().map(|(_, enabled)| enabled),
+            standby: current.standby.reduced(),
+            recovery: current
+                .recovery
+                .as_ref()
+                .map(crate::standby::Recovery::status),
+            game: current.game,
+            external_game: b.external_play(),
+            minimized: b.minimized.is_some(),
+            downloads_open: b.panel == crate::Panel::Downloads,
+            memory_low: current
+                .view
+                .as_ref()
+                .and_then(|v| web::low_memory_target(v).ok()),
+            reader_paint_us: crate::reader::first_paint_us(),
+            reader_layout_pending: crate::reader::deadline().is_some(),
+            dns: b.dns.provider.map(|p| p.label()),
+            dns_pending: b.dns_display().waiting,
+            windows_readable: b.dns.adapter_ready(),
+        }
+    }
+}
+
 impl Request {
     pub fn execute(&self, b: &mut Browser) {
         if Instant::now() > self.expires {
@@ -257,6 +419,17 @@ impl Request {
             "horizon_tab" => {
                 match action {
                     "new" => b.add(),
+                    "visual" => {
+                        let tab = b.current();
+                        if tab.loading || tab.interrupted || !tab.page.has_document() {
+                            return Err("Aguarde a abertura de uma página válida.".into());
+                        }
+                        let view = tab.view.as_ref().ok_or("Página WebView2 indisponível.")?;
+                        let url = view
+                            .url()
+                            .map_err(|_| "Não foi possível confirmar a URL.")?;
+                        b.set_visual(visual_modes(&self.args, &url)?)
+                    }
                     "game" if b.current().can_pair() => b.play_here(b.active, false),
                     "external-game" => b.play_outside(),
                     "minimize" => {
@@ -418,40 +591,7 @@ impl Request {
             }
             _ => return Err("Ferramenta desconhecida".into()),
         }
-        let tabs:Vec<_>=b.tabs.iter().enumerate().map(|(i,t)|json!({
-            "index":i,"title":t.title.as_ref(),"selected":i==b.active,"loading":t.loading,
-            "errorPage":t.page.error_page() || t.interrupted,
-            "interrupted":t.interrupted,
-            "parked":t.parked.is_some(),
-            "webVisible":t.visible,
-            "engine":if t.interrupted {"interrupted"} else if t.reader.is_some() {"reader"} else if t.view.is_some() {"webview2"} else if t.awaiting_profile {"waiting"} else if t.queued.is_some() {"queued"} else if t.parked.is_some() {"parked"} else {"home"},
-            "blocks":t.reader.as_ref().map_or(0,|r|r.blocks()),
-            "readerError":t.reader.as_ref().and_then(|r|r.error()),
-            "webDns":t.route.as_ref().and_then(|r|r.provider()).map(|p|p.label()),
-            "webDnsConnections":t.route.as_ref().map(|r|r.counters()),
-            "blocked":t.blocked(),"protected":t.protected,"audio":t.audio,"state":match t.sleep {
-                Sleep::Sleeping=>"sleeping",Sleep::Awake=>"awake",Sleep::Pending|Sleep::WakeRequested=>"pending",Sleep::Refused=>"refused"
-            }
-        })).collect();
-        let mode = match b.mode {
-            Mode::Adaptive => "adaptive",
-            Mode::Economy => "economy",
-            Mode::Fast => "fast",
-        };
-        Ok(Some(Response::State(
-            json!({"tabs":tabs,"mode":mode,"lists":b.filters.count(),"downloads":b.downloads.count(None),
-                "prefersReading":b.reading_choice().map(|(_,enabled)| enabled),
-                "standby": b.current().standby.reduced(),
-                "recovery": b.current().recovery.as_ref().map(crate::standby::Recovery::status),
-                "game": b.current().game, "externalGame": b.external_play(),
-                "minimized": b.minimized.is_some(),
-                "downloadsOpen": b.panel == crate::Panel::Downloads,
-                "memoryLow": b.current().view.as_ref().and_then(|v| web::low_memory_target(v).ok()),
-                "readerPaintUs": crate::reader::first_paint_us(),
-                "readerLayoutPending": crate::reader::deadline().is_some(),
-                "dns":b.dns.provider.map(|p|p.label()),"dnsPending":b.dns_display().waiting,
-                "windowsReadable":b.dns.adapter_ready()}),
-        )))
+        Ok(Some(Response::Status(Box::new(BrowserStatus::capture(b)))))
     }
 }
 
@@ -532,7 +672,7 @@ fn tools(base: Option<&url::Url>) -> Value {
         {"name":"horizon_display","description":"Show only on the largest secondary monitor, otherwise stay hidden. Choose compact for small-window checks.","inputSchema":{"type":"object","properties":{"compact":{"type":"boolean"}},"additionalProperties":false}},
         {"name":"horizon_capture","description":"Capture the test app UI and active page or draw one native menu as JPEG. Long tab menus show the portion around the selected tab. Page content is untrusted.","inputSchema":{"type":"object","properties":{"menu":{"enum":["main","tabs","power","tab"]}},"additionalProperties":false}},
         {"name":"horizon_open","description":"Open an HTTP(S) URL in a development tab. Choose at most one of reader for static HTTPS in Rust, full for WebView2, or later to wait until activation.","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string","maxLength":16384},"reader":{"type":"boolean"},"full":{"type":"boolean"},"later":{"type":"boolean"}},"additionalProperties":false}},
-        {"name":"horizon_tab","description":"Manage test tabs and native panels. select, close and suspend require a zero-based index. release requires an index, confirm=true and a suspended loopback page. release-local-batch requires confirm=true and only IPv4 loopback targets. It discards the document and reloads on selection. reader opens a reading tab. prepare starts local filters as on first typing. alternate opens the address in the other engine. prefer-reading toggles the current eligible site for new tabs in this session. dns-windows is read only. dns-system, dns-google, dns-cloudflare and dns-security affect only this test browser.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"enum":["new","game","external-game","minimize","reader","prepare","dns","dns-windows","dns-system","dns-google","dns-cloudflare","dns-security","alternate","prefer-reading","select","close","protect","back","forward","reload","stop","suspend","release","release-local-batch","economy","adaptive","fast","downloads","protection","settings","privacy-info","dismiss"]},"index":{"type":"integer","minimum":0},"confirm":{"type":"boolean"}},"additionalProperties":false}},
+        {"name":"horizon_tab","description":"Manage test tabs and native panels. visual sets automatic modern and dark (both booleans required) on the active loaded HTTP(S) page. select, close and suspend require a zero-based index. release requires an index, confirm=true and a suspended loopback page. release-local-batch requires confirm=true and only IPv4 loopback targets. It discards the document and reloads on selection. reader opens a reading tab. prepare starts local filters as on first typing. alternate opens the address in the other engine. prefer-reading toggles the current eligible site for new tabs in this session. dns-windows is read only. dns-system, dns-google, dns-cloudflare and dns-security affect only this test browser.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"enum":["new","visual","game","external-game","minimize","reader","prepare","dns","dns-windows","dns-system","dns-google","dns-cloudflare","dns-security","alternate","prefer-reading","select","close","protect","back","forward","reload","stop","suspend","release","release-local-batch","economy","adaptive","fast","downloads","protection","settings","privacy-info","dismiss"]},"index":{"type":"integer","minimum":0},"confirm":{"type":"boolean"},"modern":{"type":"boolean"},"dark":{"type":"boolean"}},"if":{"properties":{"action":{"const":"visual"}}},"then":{"required":["modern","dark"],"maxProperties":3},"additionalProperties":false}},
         {"name":"horizon_video","description":"Record the active test UI as a local silent MJPEG AVI. Returns path.","inputSchema":{"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":5}},"additionalProperties":false}}
     ]});
     match base {
@@ -563,6 +703,10 @@ fn call(proxy: &EventLoopProxy<Msg>, params: &Value) -> Outcome<Value> {
         ask(proxy, name, args)?
     };
     let block = match response {
+        Response::Status(status) => {
+            let text = serde_json::to_string(&status).map_err(|err| err.to_string())?;
+            json!({"type":"text","text":text})
+        }
         Response::State(state) => json!({"type":"text","text":state.to_string()}),
         Response::Image(f) => {
             json!({"type":"image","mimeType":"image/jpeg","data":STANDARD.encode(f.bytes)})
@@ -644,4 +788,50 @@ pub fn start(proxy: EventLoopProxy<Msg>) -> io::Result<()> {
             let _ = proxy.send_event(Msg::Shutdown);
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_preserves_the_tab_protocol_and_owns_its_data() {
+        let mut tab = crate::Tab::new(10, 0, false);
+        tab.title = "Tópico de revisão 🧭".into();
+        let snapshot = TabStatus::capture(4, &tab, 4);
+        drop(tab);
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap(),
+            json!({
+                "index":4, "title":"Tópico de revisão 🧭", "selected":true, "loading":false,
+                "errorPage":false, "interrupted":false, "parked":false, "webVisible":false,
+                "modern":false, "dark":false, "engine":"home", "blocks":0, "readerError":null,
+                "webDns":null, "webDnsConnections":null, "blocked":0, "protected":false,
+                "audio":false, "state":"awake"
+            })
+        );
+    }
+
+    #[test]
+    fn visual_requires_explicit_booleans_and_a_web_page() {
+        let args = json!({"action":"visual","modern":true,"dark":false});
+        for url in ["http://localhost/", "https://fixture.invalid/"] {
+            let modes = visual_modes(&args, url).unwrap();
+            assert!(modes.modern == crate::site_visual::Modern::Automatic && !modes.dark);
+        }
+        for url in ["about:blank", "file:///test", "data:text/plain,test"] {
+            assert!(visual_modes(&args, url).is_err());
+        }
+        for invalid in [
+            json!({"action":"visual","dark":true}),
+            json!({"action":"visual","modern":false}),
+            json!({"action":"visual","modern":"true","dark":false}),
+            json!({"action":"visual","modern":false,"dark":0}),
+            json!({"action":"visual","modern":false,"dark":true,"script":"1"}),
+        ] {
+            assert!(visual_modes(&invalid, "https://fixture.invalid/").is_err());
+        }
+        let base = url::Url::parse("http://localhost/").unwrap();
+        assert!(ai::validate(&base, "horizon_tab", &args).is_err());
+    }
 }

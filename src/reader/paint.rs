@@ -167,6 +167,7 @@ const _: () = assert!(size_of::<Line>() == 16);
 struct Cursor {
     block: usize,
     pos: usize,
+    direct: Option<bool>,
     y: i32,
     due: Instant,
 }
@@ -235,6 +236,7 @@ impl Layout {
             more: Some(Cursor {
                 block: 0,
                 pos: 0,
+                direct: None,
                 y: c.px(24),
                 due: Instant::now(),
             }),
@@ -242,10 +244,10 @@ impl Layout {
         }
     }
 
-    // Yield between groups of lines, keeping only an offset into the immutable
-    // article. Never retain a device context between separate paint events.
+    // Resume with the same measurement mode for this immutable block only.
+    // Neither the device context nor the width buffer survives a yield.
     fn advance(&mut self, doc: &Document, c: &mut Canvas, first: i32, budget: Duration) -> Draw {
-        let Some(cursor) = self.more.take() else {
+        let Some(mut cursor) = self.more.take() else {
             return Ok(());
         };
         let started = Instant::now();
@@ -269,7 +271,7 @@ impl Layout {
             }
             let from = b.links.partition_point(|l| l.range.start < pos);
             let mut links = b.links[from..].iter().peekable();
-            let mut fitter = gdi::LineFitter::new(&b.text, &mut widths);
+            let mut fitter = gdi::LineFitter::new(&b.text, &mut widths, cursor.direct.take());
             while pos < b.text.len() {
                 let rem = &b.text[pos..];
                 let n = fitter.fit(c, pos, available)?;
@@ -299,6 +301,7 @@ impl Layout {
                     self.more = Some(Cursor {
                         block: index,
                         pos,
+                        direct: Some(fitter.direct),
                         y,
                         due: Instant::now() + Duration::from_millis(5),
                     });
@@ -912,6 +915,33 @@ mod tests {
         });
         bind(None, 0, 0);
     }
+    #[test]
+    fn resumed_layout_classifies_each_long_block_once() {
+        let text = ["Uma linha de texto. ", "مرحبا بالعالم ", "café 🪐 "]
+            .map(|s| s.repeat(320))
+            .join("\n");
+        let doc = crate::reader::document::plain(&text);
+        let layout = gdi::measure_with(1.25, |c| {
+            let mut all = Layout::new(c, 380);
+            all.advance(&doc, c, 0, Duration::MAX)?;
+            Ok(all)
+        })
+        .unwrap();
+        let mut split = gdi::measure_with(1.25, |c| Ok(Layout::new(c, 380))).unwrap();
+        gdi::SCRIPT_CHECKS.set(0);
+        while split.more.is_some() {
+            let before = split.lines.len();
+            gdi::measure_with(1.25, |c| split.advance(&doc, c, 0, Duration::ZERO)).unwrap();
+            assert!(split.more.is_none() || split.lines.len() > before);
+        }
+        assert!(split.lines.len() > 24);
+        assert_eq!(gdi::SCRIPT_CHECKS.get(), 3);
+        assert_eq!(split.lines.len(), layout.lines.len());
+        for (a, b) in split.lines.iter().zip(layout.lines) {
+            assert_eq!((a.block, &a.text, a.top), (b.block, &b.text, b.top));
+        }
+    }
+
     #[test]
     fn yielding_in_a_paragraph_preserves_all_line_and_link_positions() {
         let base = url::Url::parse("https://example.org/").unwrap();

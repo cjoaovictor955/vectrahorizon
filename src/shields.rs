@@ -94,10 +94,11 @@ impl PageOrigin {
         };
         // Require the slash after the whole authority, including any port.
         // A prefix alone would confuse host.example with host.example.evil.
+        // The engine appends everything past that slash verbatim, except
+        // trailing C0/space. Only the authority can lose interior tabs or CR/LF.
         if url
             .strip_prefix(&source.url)
             .is_some_and(|path| path.starts_with('/'))
-            && !url.contains(['\r', '\n', '\t'])
             && !url.ends_with(|c: char| c <= ' ')
         {
             return Some(Request::preparsed(
@@ -109,8 +110,9 @@ impl PageOrigin {
                 method,
             ));
         }
-        let target = parse_url(url)?;
-        if target.url != url {
+        let prefix = network_prefix(url);
+        let target = parse_url(prefix)?;
+        if target.url != prefix {
             return Request::new(url, &source.url, kind, method).ok();
         }
         Some(Request::preparsed(
@@ -122,6 +124,29 @@ impl PageOrigin {
             method,
         ))
     }
+}
+
+// adblock 0.13.7 copies the entire input twice to resolve a host. For
+// ordinary HTTP(S) targets it appends the path verbatim after trimming
+// trailing C0/space. Keep the delimiter and let the engine parse the host,
+// port and public suffix. Request::preparsed still sees the complete URL.
+fn network_prefix(url: &str) -> &str {
+    let Some((authority, path)) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return url;
+    };
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'@' | b'?' | b'#'))
+        || url.ends_with(|c: char| c <= ' ')
+    {
+        return url;
+    }
+    &url[..url.len() - path.len()]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,6 +181,7 @@ enum CosmeticPlan {
 
 pub struct Rules {
     engine: Engine,
+    hosts: adblock::filters::atlas::HostIndex,
     lists: usize,
     source_hashes: Vec<compiled::Digest>,
 }
@@ -178,10 +204,11 @@ impl Rules {
             text.shrink_to_fit();
             set.add_filter_list(text, ParseOptions::default());
         }
-        let mut engine = Engine::new_with_filter_set(set);
+        let (mut engine, hosts) = Engine::with_host_index(set);
         neutral::install(&mut engine);
         Self {
             engine,
+            hosts,
             lists: count,
             source_hashes: Vec::new(),
         }
@@ -253,7 +280,11 @@ impl Rules {
         {
             return Decision::Block;
         }
-        let result = self.engine.check_network_request(req);
+        // A host hit only supplies an ordinary match. The same engine still
+        // applies exceptions, important rules, redirects and parameter rules.
+        let result = self
+            .engine
+            .check_network_request_subset(req, self.hosts.matches(req), false);
         if result.should_block() {
             if method == "GET"
                 && kind != "document"
@@ -691,6 +722,23 @@ mod tests {
     }
 
     #[test]
+    fn host_lookup_omits_only_the_path_of_ordinary_network_targets() {
+        let url = format!("https://cdn.site.co.uk:8443/img?key={}", "x".repeat(8192));
+        assert_eq!(network_prefix(&url), "https://cdn.site.co.uk:8443/");
+        assert_eq!(network_prefix("http://[::1]:81/ação"), "http://[::1]:81/");
+        for unusual in [
+            "https:///site.example/ad.js",
+            "https://site.example\\other/ad.js",
+            "https://user@site.example/ad.js",
+            "https://site.example?next=/ad.js",
+            "https://site.example/ad.js\u{000c}",
+            "wss://site.example/chat",
+        ] {
+            assert_eq!(network_prefix(unusual), unusual);
+        }
+    }
+
+    #[test]
     fn prepared_sources_match_canonical_requests_and_private_boundaries() {
         let rules = Rules::compile(vec![
             "||cdn.site.co.uk^$script,domain=news.site.co.uk\n@@||cdn.site.co.uk/library.js$script\n||site.co.uk^$removeparam=click\n||ads.example^$third-party".into()
@@ -706,11 +754,20 @@ mod tests {
             let site = PageOrigin::new(origin.to_owned());
             for target in [
                 format!("{origin}/news/%C3%A7?click=yes&keep=2"),
+                format!("{origin}/js/á\r\nfile.js?q=a\tb"),
+                format!("{origin}/asset.js?q={}", "x".repeat(8192)),
                 format!("{origin}/asset.js\u{000c}"),
                 format!("{origin}.example.com/a.js"),
                 format!("{origin}@ads.example/a.js"),
                 "https://cdn.site.co.uk/library.js".into(),
                 "https://cdn.site.co.uk/ad.js".into(),
+                "https://cdn.site.co.uk:8443/ad.js?click=yes&keep=2#part".into(),
+                "https://cdn.site.co.uk/ad.js\u{000c}".into(),
+                "https://[::1]:81/ação?q=https://ads.example/".into(),
+                "https:///ads.example/ad.js".into(),
+                "https://site.example\\ads.example/ad.js".into(),
+                "https://site.example?next=/ad.js".into(),
+                format!("https://cdn.site.co.uk/lib.js?click={}", "x".repeat(8192)),
                 "https://ADS.example/ad.js".into(),
                 "https://bücher.example/test.js".into(),
                 "wss://news.site.co.uk/chat".into(),
@@ -728,12 +785,14 @@ mod tests {
                     if let (Some(a), Some(b)) = (direct, cached) {
                         assert_eq!(a.url, b.url);
                         assert_eq!(a.hostname, b.hostname);
+                        assert_eq!(a.hostname_hashes, b.hostname_hashes);
+                        assert_eq!(a.method, b.method);
                         assert_eq!(a.source_hostname_hashes, b.source_hostname_hashes);
                         assert_eq!(a.is_third_party, b.is_third_party);
                         assert_eq!(a.request_type, b.request_type);
                         assert_eq!(a.get_tokens(), b.get_tokens());
                     }
-                    for policy in [Strict, Compatible, Normal] {
+                    for policy in [Strict, Policy::Balanced, Compatible, Normal] {
                         assert_eq!(
                             rules.filter(&target, kind, method, policy, |u| site
                                 .request(u, kind, method)),

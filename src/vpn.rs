@@ -41,6 +41,22 @@ impl Route {
 
 pub(super) const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
+#[derive(Debug, PartialEq, Eq)]
+enum WarpAction {
+    Verify,
+    Reconnect,
+    Close,
+}
+
+fn warp_action(local: bool, row: usize) -> Option<WarpAction> {
+    match row {
+        2 if local => Some(WarpAction::Verify),
+        3 => Some(WarpAction::Reconnect),
+        4 => Some(WarpAction::Close),
+        _ => None,
+    }
+}
+
 impl Browser {
     pub(super) fn open_tor(&mut self) -> crate::Result<()> {
         #[cfg(feature = "dev-mcp")]
@@ -132,25 +148,30 @@ impl Browser {
         }
         let active = self.current().vpn.active();
         if active {
-            match choices(&[
-                Choice::heading(
-                    "VectraVPN",
-                    if warp::check().is_ok() {
-                        "Esta aba usa o WARP"
-                    } else {
-                        "Sem conexão com o WARP"
-                    },
-                ),
-                Choice::new("Verificar conexão", "Consultar a Cloudflare em nova aba").detail(),
-                Choice::new("Reconectar", ""),
+            // The local listener cannot confirm the exit of a request.
+            let local = warp::check().is_ok();
+            let (status, verify) = if local {
+                (
+                    "Proxy local detectado · teste a saída",
+                    Choice::new("Verificar conexão", "Consultar a Cloudflare em nova aba").detail(),
+                )
+            } else {
+                (
+                    "Proxy local não confirmado",
+                    Choice::heading("Verificação indisponível", "Reconecte para testar a saída"),
+                )
+            };
+            let row = choices(&[
+                Choice::heading("VectraVPN · WARP", status),
+                verify,
+                Choice::new("Reconectar", "Sem recarregar a página").detail(),
                 Choice::new("Fechar esta aba", "Mantém as outras abas").detail(),
-            ])? {
-                2 => {
-                    return self.open_link(url::Url::parse(TRACE)?, true);
-                }
-                3 => {}
-                4 => return self.close(self.active),
-                _ => return Ok(()),
+            ])?;
+            match warp_action(local, row) {
+                Some(WarpAction::Verify) => return self.open_link(url::Url::parse(TRACE)?, true),
+                Some(WarpAction::Reconnect) => {}
+                Some(WarpAction::Close) => return self.close(self.active),
+                None => return Ok(()),
             }
         } else if !warp::cli()?.is_file() {
             #[cfg(feature = "dev-mcp")]
@@ -302,6 +323,19 @@ async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, host: &str, port: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warp_exit_check_requires_a_verified_local_proxy_and_explicit_selection() {
+        assert_eq!(warp_action(false, 2), None);
+        assert_eq!(warp_action(true, 2), Some(WarpAction::Verify));
+        for local in [false, true] {
+            assert_eq!(warp_action(local, 0), None);
+            assert_eq!(warp_action(local, 1), None);
+            assert_eq!(warp_action(local, 3), Some(WarpAction::Reconnect));
+            assert_eq!(warp_action(local, 4), Some(WarpAction::Close));
+        }
+    }
+
     #[test]
     fn socks_forwards_the_name_and_consumes_only_the_reply() {
         tokio::runtime::Builder::new_current_thread()

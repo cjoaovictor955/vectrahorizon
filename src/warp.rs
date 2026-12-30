@@ -271,6 +271,10 @@ fn configurable(v: &serde_json::Value, status: &serde_json::Value) -> bool {
             || (v["sources"]["operation_mode"] == "default"
                 && v["settings"]["operation_mode"] == "warp"))
 }
+// Policy can change while the CLI prepares the proxy, even if the port stays the same.
+fn can_connect(settings: &serde_json::Value, status: &serde_json::Value) -> bool {
+    local(settings) && configurable(settings, status)
+}
 pub(crate) fn start() -> Result<(), &'static str> {
     let settings = read("settings")?;
     let status = read("status")?;
@@ -283,8 +287,8 @@ pub(crate) fn start() -> Result<(), &'static str> {
     if !local(&settings) {
         command(&["mode", "proxy"])?;
     }
-    if !local(&read("settings")?) || read("status")?["status"] != "Disconnected" {
-        return Err(IN_USE);
+    if !can_connect(&read("settings")?, &read("status")?) {
+        return Err("Conexão cancelada. Confira o modo local e as permissões do WARP.");
     }
     command(&["connect"])?;
     for _ in 0..24 {
@@ -326,6 +330,28 @@ mod tests {
         assert!(local(
             &json!({"settings":{"operation_mode":"proxy","proxy_port":40000}})
         ));
+    }
+
+    #[test]
+    fn connect_rechecks_policy_even_when_the_proxy_is_still_local() {
+        use serde_json::json;
+        let off = json!({"status":"Disconnected"});
+        let proxy = json!({
+            "settings": {"operation_mode":"proxy", "proxy_port":40000},
+            "sources": {"operation_mode":"consumer_overrides", "proxy_port":"default"}
+        });
+        assert!(can_connect(&proxy, &off));
+        for field in ["operation_mode", "proxy_port"] {
+            let mut managed = proxy.clone();
+            managed["sources"][field] = json!("policy");
+            assert!(local(&managed));
+            assert!(!can_connect(&managed, &off), "{field}");
+        }
+        assert!(!can_connect(&proxy, &json!({"status":"Connecting"})));
+        let warp =
+            json!({"settings":{"operation_mode":"warp"},"sources":{"operation_mode":"default"}});
+        assert!(configurable(&warp, &off));
+        assert!(!can_connect(&warp, &off));
     }
 
     fn listener() -> Row {

@@ -145,11 +145,26 @@ pub struct Burst {
 impl Burst {
     const WINDOW: Duration = Duration::from_secs(3);
 
-    pub fn observe(&mut self, elapsed: Duration, hidden: Duration, sleeping: bool) {
-        if elapsed.saturating_sub(hidden) <= Self::WINDOW {
+    pub fn observe(
+        &mut self,
+        elapsed: Duration,
+        hidden: Duration,
+        sleeping: bool,
+        brief_visit: impl FnOnce() -> bool,
+    ) {
+        // Once active, only a confirmed suspension can still change the cap
+        // or settle the window. Awake candidates get their own budget below.
+        if elapsed.saturating_sub(hidden) <= Self::WINDOW
+            && (sleeping || !self.active())
+            && brief_visit()
+        {
             self.recent += 1;
             self.confirmed += usize::from(sleeping);
         }
+    }
+
+    pub fn active(&self) -> bool {
+        self.recent >= 3
     }
 
     // Only an actual suspension of every other controller can qualify.
@@ -158,8 +173,30 @@ impl Burst {
         self.confirmed >= 3 && self.confirmed + 1 == controllers
     }
 
+    // VectraFlux: use the acknowledgements of the other background views
+    // as a barrier. A pending/refused/protected peer must not open it.
+    pub fn last_hidden(&self, controllers: usize, away: bool) -> bool {
+        away && self.active() && self.confirmed >= 2 && self.confirmed + 2 == controllers
+    }
+
+    // With every other hidden document confirmed and the active one ready,
+    // the last short visit needs only the handoff window, not a second wait.
+    pub fn tail_delay(&self, controllers: usize, away: bool) -> Option<Duration> {
+        self.last_hidden(controllers, away)
+            .then_some(Duration::from_millis(100))
+    }
+
+    // One more candidate can follow a confirmed suspension, but leave
+    // the user's first return choice alone until this one also confirms.
+    pub fn last_pair(&self, controllers: usize, candidates: usize, away: bool) -> bool {
+        away && self.active()
+            && self.confirmed > 0
+            && candidates == 2
+            && self.confirmed + 3 == controllers
+    }
+
     pub fn cap(&self, budget: Duration, rank: usize, away: bool) -> Duration {
-        if self.recent < 3 {
+        if !self.active() {
             return budget;
         }
         // Protect an immediate return to the highest ranked document.
@@ -240,9 +277,8 @@ impl Mode {
         expected: ReturnTime,
         unfocused_since: Option<u64>,
     ) -> Duration {
-        let due = idle_since + budget;
         if !matches!(self, Self::Economy) {
-            return due;
+            return idle_since + budget;
         }
         // Only a visit to this page can restart the clock. Allow time for
         // graphics cleanup (observed around 5–6 s) even for a fast pair.
@@ -251,8 +287,11 @@ impl Mode {
             ReturnTime::Regular(seconds) if unfocused_since.is_none() => u64::from(seconds) + 1,
             _ => 8,
         };
-        let due = due.min(idle_since + Duration::from_secs(limit));
-        if let Some(away) = unfocused_since {
+        let budget = budget.min(Duration::from_secs(limit));
+        let due = idle_since + budget;
+        if let Some(away) = unfocused_since
+            && budget > Duration::from_secs(7)
+        {
             // Losing focus must never postpone an already imminent suspension.
             let inactive = idle_since.max(Duration::from_secs(away));
             due.min(inactive + Duration::from_secs(7))
@@ -295,14 +334,40 @@ impl Mode {
         normal.min(limit)
     }
 
-    // Return a budget rank per tab. All tabs beyond the last possible warm
-    // slot share one rank, independent of their iteration order.
-    pub fn ranked(self, candidates: &mut [Candidate]) -> impl Iterator<Item = (usize, usize)> {
-        let limit = match self {
+    fn rank_limit(self) -> usize {
+        match self {
             Self::Economy => 1,
             Self::Adaptive => MAX_WARM_SLOTS,
             Self::Fast => 2 * MAX_WARM_SLOTS,
-        };
+        }
+    }
+
+    // The tail of each pool shares a rank. Only Economy distinguishes brief
+    // visits there. Keep the cache local to this pass, before applying each
+    // document's return pattern, burst eligibility and idle timestamp.
+    pub fn budgets(
+        self,
+        state: WindowState,
+        pressure: bool,
+        pages: [usize; 2],
+    ) -> impl FnMut(bool, usize, &Usage) -> Duration {
+        let limit = self.rank_limit();
+        let mut tail = [[None; 2]; 2];
+        move |private, rank, usage| {
+            let pool = usize::from(private);
+            let calculate = || self.sleep_budget(state, rank, pressure, pages[pool], usage);
+            if rank < limit {
+                return calculate();
+            }
+            let brief = matches!(self, Self::Economy) && usage.brief();
+            *tail[pool][usize::from(brief)].get_or_insert_with(calculate)
+        }
+    }
+
+    // Return a budget rank per tab. All tabs beyond the last possible warm
+    // slot share one rank, independent of their iteration order.
+    pub fn ranked(self, candidates: &mut [Candidate]) -> impl Iterator<Item = (usize, usize)> {
+        let limit = self.rank_limit();
         let economy = matches!(self, Self::Economy);
         let mut best: [Option<&Candidate>; 2] = [None; 2];
         if economy {
@@ -378,15 +443,87 @@ mod tests {
     use super::*;
     const NORMAL: WindowState = WindowState::Active;
     #[test]
+    fn last_hidden_needs_all_peers_confirmed_and_no_focus() {
+        let mut burst = Burst::default();
+        let ms = Duration::from_millis;
+        for sleeping in [true, false, false] {
+            burst.observe(ms(500), ms(100), sleeping, || true);
+        }
+        assert!(!burst.last_hidden(4, true));
+        assert!(burst.last_pair(4, 2, true));
+        assert!(!burst.last_pair(4, 2, false));
+        assert!(!burst.last_pair(4, 1, true));
+        assert!(!burst.last_pair(5, 2, true));
+        assert!(!burst.last_pair(4, 3, true));
+        let mut confirmed = Burst::default();
+        for sleeping in [true, true, false] {
+            confirmed.observe(ms(500), ms(100), sleeping, || true);
+        }
+        assert!(confirmed.last_hidden(4, true));
+        assert!(!confirmed.last_hidden(4, false));
+        assert!(!confirmed.last_hidden(5, true));
+        assert!(!confirmed.last_hidden(3, true));
+        assert!(!confirmed.settled(4));
+    }
+
+    #[test]
+    fn final_handoff_requires_the_entire_group_to_confirm() {
+        let ms = Duration::from_millis;
+        let mut burst = Burst::default();
+        burst.observe(ms(600), ms(200), false, || true);
+        burst.observe(ms(600), ms(300), true, || true);
+        assert!(!burst.last_hidden(4, true));
+        burst.observe(ms(600), ms(400), true, || true);
+        assert!(burst.last_hidden(4, true));
+        assert_eq!(burst.tail_delay(4, true), Some(ms(100)));
+        assert_eq!(burst.tail_delay(4, false), None);
+        assert_eq!(burst.tail_delay(5, true), None);
+    }
+
+    #[test]
+    fn burst_checks_documents_only_in_the_recent_window() {
+        let ms = Duration::from_millis;
+        let mut burst = Burst::default();
+        let mut checks = 0;
+        for hidden in [0, 999, 1000, 2000, 3000, 4000] {
+            burst.observe(ms(4000), ms(hidden), true, || {
+                checks += 1;
+                hidden != 2000
+            });
+        }
+        assert_eq!(checks, 4);
+        assert!(burst.settled(4));
+        assert_eq!(burst.cap(ms(7000), 0, true), ms(750));
+    }
+
+    #[test]
+    fn active_burst_skips_extra_visits_but_still_counts_confirmations() {
+        let ms = Duration::from_millis;
+        let mut burst = Burst::default();
+        let mut visits = 0;
+        for sleeping in [false, false, false, false, true, true, true] {
+            burst.observe(ms(4000), ms(1000), sleeping, || {
+                visits += 1;
+                true
+            });
+        }
+        assert_eq!(visits, 6);
+        assert_eq!(burst.cap(ms(7000), 0, true), ms(750));
+        assert!(!burst.settled(8));
+    }
+
+    #[test]
     fn burst_requires_three_recent_documents_and_preserves_earlier_deadlines() {
         let ms = Duration::from_millis;
         let mut burst = Burst::default();
         for hidden in [999, 1000, 3800] {
-            burst.observe(ms(4000), ms(hidden), false);
+            burst.observe(ms(4000), ms(hidden), false, || true);
         }
+        assert!(!burst.active());
         assert_eq!(burst.cap(ms(7000), 0, true), ms(7000));
         assert_eq!(burst.cap(ms(3000), 1, false), ms(3000));
-        burst.observe(ms(4000), ms(3900), false);
+        burst.observe(ms(4000), ms(3900), false, || true);
+        assert!(burst.active());
         assert_eq!(burst.cap(ms(7000), 0, true), ms(1500));
         assert_eq!(burst.cap(ms(7000), 0, false), ms(7000));
         assert_eq!(burst.cap(ms(3000), 1, false), ms(1000));
@@ -399,15 +536,15 @@ mod tests {
         let mut burst = Burst::default();
         let ms = Duration::from_millis;
         for hidden in [999, 1000, 2800] {
-            burst.observe(ms(4000), ms(hidden), true);
+            burst.observe(ms(4000), ms(hidden), true, || true);
         }
-        burst.observe(ms(4000), ms(3900), false);
+        burst.observe(ms(4000), ms(3900), false, || true);
         assert_eq!(burst.cap(ms(7000), 0, true), ms(750));
         assert!(!burst.settled(4));
         assert!(!burst.settled(3));
         let mut confirmed = Burst::default();
         for hidden in [1000, 2800, 3900] {
-            confirmed.observe(ms(4000), ms(hidden), true);
+            confirmed.observe(ms(4000), ms(hidden), true, || true);
         }
         assert!(confirmed.settled(4));
         assert!(!confirmed.settled(5));
@@ -511,6 +648,41 @@ mod tests {
                         actual, expected,
                         "len={len}, private_every={private_every}, limit={limit}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_budgets_match_individual_deadlines_in_both_pools() {
+        let brief = Usage::new(0);
+        let mut engaged = Usage::new(0);
+        engaged.visit(1);
+        for mode in [Mode::Economy, Mode::Adaptive, Mode::Fast] {
+            for state in [
+                NORMAL,
+                WindowState::Inactive,
+                WindowState::Minimized(14),
+                WindowState::Minimized(15),
+                WindowState::Minimized(60),
+                WindowState::Minimized(300),
+                WindowState::Minimized(900),
+            ] {
+                for pages in [[2, 3], [5, 6], [128, 1]] {
+                    for pressure in [false, true] {
+                        let mut budget = mode.budgets(state, pressure, pages);
+                        for rank in (0..=10).rev().chain(0..=10) {
+                            for private in [true, false] {
+                                for usage in [&brief, &engaged] {
+                                    let count = pages[usize::from(private)];
+                                    assert_eq!(
+                                        budget(private, rank, usage),
+                                        mode.sleep_budget(state, rank, pressure, count, usage)
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

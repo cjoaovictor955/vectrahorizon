@@ -223,7 +223,7 @@ struct Canvas
             return;
         drawLogo(g, x, y, s);
     }
-    void brand(float mid, float y, float size)
+    void brand(float mid, float y, float size, float progress)
     {
         if (!visible(mid - 5 * size, y - size, 10 * size, 2 * size))
             return;
@@ -235,7 +235,7 @@ struct Canvas
         g.MeasureString(L"Horizon", -1, second(), PointF{}, format, &b);
         const float x = mid - (a.Width + b.Width - size * 1.93f) / 2;
         const float top = y - a.Height / 2 - size * .05f;
-        logo(x - size * 1.12f, y, size / 36);
+        logo(x - size * 1.12f, y, size / 36 * std::lerp(.78f, 1.f, progress));
         SolidBrush bright(Color(0xfff7faff)), soft(Color(0xffbfd5ff));
         g.DrawString(L"Vectra", -1, first(), PointF{x, top}, format, &bright);
         g.DrawString(L"Horizon", -1, second(), PointF{x + a.Width + .4f, top}, format, &soft);

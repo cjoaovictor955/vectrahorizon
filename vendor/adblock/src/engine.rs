@@ -129,15 +129,35 @@ impl Engine {
 
     #[doc(hidden)]
     pub fn new_with_filter_set_no_optimize(set: FilterSet) -> Self {
-        Self::new_with_filter_set_internal(set, false)
+        Self::new_with_filter_set_internal(set, false, None)
     }
 
     /// Loads rules from the given `FilterSet`.
     pub fn new_with_filter_set(set: FilterSet) -> Self {
-        Self::new_with_filter_set_internal(set, true)
+        Self::new_with_filter_set_internal(set, true, None)
     }
 
-    fn new_with_filter_set_internal(set: FilterSet, optimize: bool) -> Self {
+    /// The returned pair must be used together, including after a cache restore.
+    /// Ordinary Engine constructors and their DAT format stay self-contained.
+    pub fn with_host_index(set: FilterSet) -> (Self, crate::filters::atlas::HostIndex) {
+        let mut hosts = crate::filters::atlas::HostIndex::default();
+        let large = !set.debug
+            && set
+                .list_sources
+                .iter()
+                .map(|s| s.list_text.len())
+                .sum::<usize>()
+                >= 256 * 1024;
+        let engine = Self::new_with_filter_set_internal(set, true, large.then_some(&mut hosts));
+        (engine, hosts)
+    }
+
+    fn new_with_filter_set_internal(
+        set: FilterSet,
+        optimize: bool,
+        atlas: Option<&mut crate::filters::atlas::HostIndex>,
+    ) -> Self {
+        let mut hosts = Vec::new();
         let debug = set.debug;
         let mut builder = EngineFlatBuilder::default();
         let mut network_rules_builder = NetworkRulesBuilder::new(optimize);
@@ -153,6 +173,13 @@ impl Engine {
                 let parsed_line = parse_filter(line, debug, list_source.parse_options);
                 match parsed_line {
                     Ok(ParsedLine::Network(filter)) => {
+                        if atlas.is_some()
+                            && let Some(entry) = network_rules_builder.take_host(&filter)
+                        {
+                            hosts.push(entry);
+                            network_filter_count += 1;
+                            continue;
+                        }
                         let debug_data = if debug {
                             NetworkFilterDebugData {
                                 source_index: source_index as u32,
@@ -207,6 +234,9 @@ impl Engine {
             );
 
             source_info_vec.push(source_info);
+        }
+        if let Some(index) = atlas {
+            *index = network_rules_builder.finish_hosts(hosts);
         }
         let network_rules_offset = FlatSerialize::serialize(network_rules_builder, &mut builder);
         // The network builder has consumed the last borrowed filter. Release

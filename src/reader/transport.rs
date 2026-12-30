@@ -77,24 +77,46 @@ enum Encoding {
 // The HTML encoding standard maps ISO-8859-1 to windows-1252. Only the
 // C1 range differs from the corresponding Unicode scalar value.
 // https://encoding.spec.whatwg.org/index-windows-1252.txt
-fn western(bytes: &[u8]) -> Outcome<String> {
+fn western(mut bytes: Vec<u8>) -> Outcome<String> {
     const C1: [u16; 32] = [
         0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
         0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
         0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
     ];
-    let mut text = String::with_capacity(bytes.len());
-    for &b in bytes {
-        let ch = match b {
-            128..=159 => char::from_u32(u32::from(C1[(b - 128) as usize])).ok_or(FORMAT)?,
-            _ => char::from(b),
-        };
-        if text.len() + ch.len_utf8() > MAX_BODY {
+    let decode = |b: u8| match b {
+        128..=159 => char::from_u32(u32::from(C1[(b - 128) as usize])).ok_or(FORMAT),
+        _ => Ok(char::from(b)),
+    };
+    // Each source byte becomes at least one UTF-8 byte. Expand backwards
+    // so that writing a character never overwrites unread input.
+    let len = bytes.len();
+    let mut end = len;
+    for &b in &bytes {
+        if b.is_ascii() {
+            continue;
+        }
+        end += decode(b)?.len_utf8() - 1;
+        if end > MAX_BODY {
             return Err("O texto decodificado ultrapassou 4 MiB.");
         }
-        text.push(ch);
     }
-    Ok(text)
+    bytes.reserve_exact(end - len);
+    bytes.resize(end, 0);
+    let mut tail = len;
+    while end > tail {
+        // Move each ASCII run as a unit. The leading ASCII prefix stays put.
+        let i = bytes[..tail]
+            .iter()
+            .rposition(|b| !b.is_ascii())
+            .ok_or(FORMAT)?;
+        end -= tail - i - 1;
+        bytes.copy_within(i + 1..tail, end);
+        let ch = decode(bytes[i])?;
+        end -= ch.len_utf8();
+        ch.encode_utf8(&mut bytes[end..]);
+        tail = i;
+    }
+    String::from_utf8(bytes).map_err(|_| FORMAT)
 }
 
 impl Media {
@@ -134,7 +156,7 @@ impl Media {
         }
         let mut text =
             if matches!(self.encoding, Encoding::Western) && !bytes.starts_with(b"\xef\xbb\xbf") {
-                western(&bytes)?
+                western(bytes)?
             } else {
                 String::from_utf8(bytes).map_err(|_| FORMAT)?
             };
@@ -152,6 +174,10 @@ impl Media {
 fn append(bytes: &mut Vec<u8>, chunk: &[u8]) -> Outcome<()> {
     if chunk.len() > MAX_BODY.saturating_sub(bytes.len()) {
         return Err("A página ultrapassou o limite de 4 MiB.");
+    }
+    // Irregular WinHTTP reads can otherwise double a nearly full buffer.
+    if bytes.capacity() > MAX_BODY / 2 && bytes.len() + chunk.len() > bytes.capacity() {
+        bytes.reserve_exact(MAX_BODY - bytes.len());
     }
     bytes.extend_from_slice(chunk);
     Ok(())
@@ -517,6 +543,37 @@ mod tests {
     }
 
     #[test]
+    fn western_reuses_the_download_buffer_and_respects_the_utf8_limit() {
+        let media = Media::parse("text/plain; charset=windows-1252").unwrap();
+        for (raw, expected) in [
+            (b"ASCII".as_slice(), "ASCII"),
+            (b"\x80a\xe9b\x94", "€aéb”"),
+            (b"\xef\xbb\xbf\xf0\x9f\x8c\x90", "🌐"),
+        ] {
+            let mut data = Vec::with_capacity(32);
+            data.extend_from_slice(raw);
+            let ptr = data.as_ptr();
+            let Response::Plain(text) = media.decode(data).unwrap() else {
+                panic!("expected plain text")
+            };
+            assert_eq!(text, expected);
+            assert_eq!(text.as_ptr(), ptr, "{expected}");
+        }
+        let mut exact = vec![b'a'; MAX_BODY - 2];
+        exact[0] = 0x80;
+        let Response::Plain(text) = media.decode(exact).unwrap() else {
+            panic!("expected plain text")
+        };
+        assert!(text.starts_with('€'));
+        assert_eq!(text.len(), MAX_BODY);
+        assert_eq!(text.capacity(), MAX_BODY);
+        drop(text);
+        let mut overflow = vec![b'a'; MAX_BODY - 1];
+        overflow[0] = 0x80;
+        assert!(media.decode(overflow).is_err());
+    }
+
+    #[test]
     fn only_supports_declared_text_formats_and_valid_bytes() {
         let html = Media::parse("Text/HTML; charset=\"UTF-8\"").unwrap();
         let Response::Html(text) = html.decode(b"\xef\xbb\xbf<p>ok".to_vec()).unwrap() else {
@@ -553,5 +610,6 @@ mod tests {
         append(&mut bytes, b"a").unwrap();
         assert!(append(&mut bytes, b"b").is_err());
         assert_eq!(bytes.len(), 4 * 1024 * 1024);
+        assert_eq!(bytes.capacity(), MAX_BODY);
     }
 }

@@ -374,17 +374,26 @@ void Shell::panels(Canvas &c)
     const auto accent = privacy() ? 0xffd0b6ff : blue;
     if (page == 6)
     {
-        for (int i = 0; i < 3; ++i)
+        // Keep both appearance actions in the header, even in the short layout.
+        const bool customize = !privacy() && !site[0];
+        const float titleSpace = area - (customize ? 284.f : 184.f);
+        const float inset = titleSpace >= 180 ? 28.f : 0.f;
+        if (inset > 0)
         {
-            const float center = 22.f + 6 * i, knob = left + (i == 1 ? 14 : 6);
-            c.line(left + 2, center, left + 18, center, panel_design::ice, 1.5f);
-            c.dot(knob, center, 2.7f, panel_design::ice);
-            c.dot(knob, center, 1.2f, panel_design::panel);
+            for (int i = 0; i < 3; ++i)
+            {
+                const float center = 22.f + 6 * i, knob = left + (i == 1 ? 14 : 6);
+                c.line(left + 2, center, left + 18, center, panel_design::ice, 1.5f);
+                c.dot(knob, center, 2.7f, panel_design::ice);
+                c.dot(knob, center, 1.2f, panel_design::panel);
+            }
         }
-        c.label(L"Configurações", left + 28, 8, area - 240, 40, 21, white, true, false);
-        if (!privacy() && !site[0])
-            chip(c, right - 204, 12, 120, L"Personalizar", Customize);
-        chip(c, right - 76, 12, 76, L"Fechar", Cancel);
+        c.label(L"Configurações", left + inset, 8, titleSpace - inset, 40, titleSpace < 152 ? 16.f : 20.f,
+                white, true, false);
+        if (customize)
+            chip(c, right - 278, 12, 94, L"Personalizar", Customize);
+        chip(c, right - 178, 12, 111, L"Visual dos sites", SiteAppearance);
+        chip(c, right - 61, 12, 61, L"Fechar", Cancel);
         // A window created on a higher-DPI monitor can start below its logical minimum.
         const bool shortPanel = sheetHeight < (showUpdateCheck() ? 364.f : 326.f);
         const bool dense = sheetHeight < (showUpdateCheck() ? 410.f : 366.f);
@@ -433,7 +442,7 @@ void Shell::panels(Canvas &c)
             chip(c, right - half, options, half,
                  tabMotion.enabled ? L"Animações · Sim" : L"Animações · Não", ToggleMotion, tabMotion.enabled);
         else
-            c.label(L"Sem animações em alto contraste", right - half, options, half, 32, 13, muted);
+            c.label(L"Windows desativou as animações", right - half, options, half, 32, 13, muted);
         const bool security = !privacy() && !site[0];
         const float shortcutWidth = area - (security ? 18.f : 12.f);
         const float dnsWidth = shortcutWidth * .15f, filters = shortcutWidth * (security ? .22f : .42f);

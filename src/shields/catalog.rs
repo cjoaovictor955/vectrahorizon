@@ -149,10 +149,9 @@ impl List {
     // its SHA-256 against the exact source already accepted in this session.
     pub(super) fn read_parts<'a>(
         &self,
-        path: &Path,
+        file: File,
         raw: &'a mut String,
     ) -> Option<(&'a str, &'a str)> {
-        let file = File::open(path).ok()?;
         let limit = self.limit() as u64 + 256;
         let size = file.metadata().ok()?.len();
         if size > limit {
@@ -167,8 +166,11 @@ impl List {
         raw.split_once('\n')
     }
     fn read(&self, path: &Path) -> Option<Stored> {
+        self.read_file(File::open(path).ok()?)
+    }
+    fn read_file(&self, file: File) -> Option<Stored> {
         let mut raw = String::new();
-        let (tag, body) = self.read_parts(path, &mut raw)?;
+        let (tag, body) = self.read_parts(file, &mut raw)?;
         if !self.valid(body) {
             return None;
         }
@@ -229,10 +231,72 @@ impl List {
     }
 }
 
-pub(super) fn cached(dir: &Path) -> impl Iterator<Item = String> + '_ {
+// VectraTrama. Measure the cost of opening a local list separately from
+// decoding, hashing and compiling it. Only a stalled open widens the
+// window. No helper ever sees the contents or builds a second engine.
+fn ordered_open<T: Send + Sync>(
+    count: usize,
+    threshold: Duration,
+    open: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const LANES: usize = 4;
+    let mut files = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = Instant::now();
+        files.push(open(i));
+        let remaining = count - files.len();
+        if remaining < LANES || start.elapsed() < threshold {
+            continue;
+        }
+
+        // Only handles are staged, at most one per remaining catalog entry.
+        // The original filter worker also drains the queue, so missing
+        // threads cannot omit an exception or force a second open.
+        let base = files.len();
+        let slots: Vec<_> = (0..remaining).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        let drain = || {
+            loop {
+                let id = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(id) else { break };
+                slot.get_or_init(|| open(base + id));
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..LANES {
+                if std::thread::Builder::new()
+                    .name("trama".into())
+                    .spawn_scoped(scope, drain)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drain();
+        });
+        files.extend(
+            slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| slot.into_inner().unwrap_or_else(|| open(base + i))),
+        );
+        break;
+    }
+    files
+}
+
+pub(super) fn cached(dir: &Path) -> impl Iterator<Item = String> {
+    let files = ordered_open(LISTS.len(), Duration::from_millis(2), |i| {
+        File::open(dir.join(LISTS[i].name)).ok()
+    });
     LISTS
         .iter()
-        .filter_map(move |list| list.read(&dir.join(list.name)).map(|s| s.text))
+        .zip(files)
+        .filter_map(|(list, file)| list.read_file(file?).map(|stored| stored.text))
 }
 pub(super) fn next_check(dir: &Path) -> Duration {
     LISTS
@@ -288,6 +352,58 @@ pub(super) fn refresh(dir: &Path, force: bool) -> io::Result<Report> {
 mod tests {
     use super::*;
     #[test]
+    fn trama_keeps_order_gaps_and_single_open_per_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for threshold in [Duration::MAX, Duration::ZERO] {
+            for size in [0, 1, 4, 5, 7, LISTS.len()] {
+                let calls: Vec<_> = (0..size).map(|_| AtomicUsize::new(0)).collect();
+                let expected = |i: usize| (i % 3 != 1).then_some(i);
+                let actual = ordered_open(size, threshold, |i| {
+                    calls[i].fetch_add(1, Ordering::Relaxed);
+                    if i == 1 {
+                        std::thread::yield_now();
+                    }
+                    expected(i)
+                });
+                assert_eq!(actual, (0..size).map(expected).collect::<Vec<_>>());
+                assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+            }
+        }
+    }
+
+    #[test]
+    fn trama_keeps_validation_on_preopened_handles() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("vh-{:032x}", GUID::new().unwrap().to_u128()));
+        fs::create_dir(&dir)?;
+        let mut expected = Vec::new();
+        let mut paths = Vec::new();
+        for (i, list) in LISTS.iter().enumerate() {
+            if i % 3 == 0 {
+                continue;
+            }
+            let path = dir.join(list.name);
+            paths.push(path.clone());
+            if i % 3 == 1 {
+                fs::write(path, b"tag\ninvalid")?;
+                continue;
+            }
+            let mut body = format!("! {}\n||test{i}.example^\n##.ad{i}\n", list.marker);
+            while body.len() < list.min {
+                body.push_str("! conteúdo de teste\n");
+            }
+            fs::write(path, format!("\n{body}"))?;
+            expected.push(body);
+        }
+        assert!(!expected.is_empty());
+        assert_eq!(cached(&dir).collect::<Vec<_>>(), expected);
+        for file in paths {
+            fs::remove_file(file)?;
+        }
+        fs::remove_dir(dir)
+    }
+
+    #[test]
     fn cached_bodies_borrow_one_bounded_buffer() -> io::Result<()> {
         let list = &LISTS[0];
         let path = std::env::temp_dir().join(format!("vh-{:032x}", GUID::new()?.to_u128()));
@@ -295,19 +411,22 @@ mod tests {
         let mut f = File::create_new(&path)?;
         f.write_all(b"\"old\"\nfirst body")?;
         assert_eq!(
-            list.read_parts(&path, &mut raw),
+            list.read_parts(File::open(&path)?, &mut raw),
             Some(("\"old\"", "first body"))
         );
         let buffer = raw.as_ptr();
         fs::write(&path, "\nshort")?;
-        assert_eq!(list.read_parts(&path, &mut raw), Some(("", "short")));
+        assert_eq!(
+            list.read_parts(File::open(&path)?, &mut raw),
+            Some(("", "short"))
+        );
         assert_eq!(raw.as_ptr(), buffer);
         fs::write(&path, "no separator")?;
-        assert!(list.read_parts(&path, &mut raw).is_none());
+        assert!(list.read_parts(File::open(&path)?, &mut raw).is_none());
         fs::write(&path, b"\xff\nshort")?;
-        assert!(list.read_parts(&path, &mut raw).is_none());
+        assert!(list.read_parts(File::open(&path)?, &mut raw).is_none());
         f.set_len(list.limit() as u64 + 257)?;
-        assert!(list.read_parts(&path, &mut raw).is_none());
+        assert!(list.read_parts(File::open(&path)?, &mut raw).is_none());
         drop(f);
         fs::remove_file(path)
     }

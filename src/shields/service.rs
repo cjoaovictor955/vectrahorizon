@@ -129,10 +129,17 @@ impl Service {
             .name("filtros".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-                let update = std::panic::catch_unwind(|| {
-                    let compile = || Box::new(cache.load(&dir));
+                let (update, compiled) = std::panic::catch_unwind(|| {
+                    // A live engine can still carry digests for its next
+                    // retirement. Only a real parse needs the heap hint.
+                    let mut compiled = false;
+                    let mut prepare = || {
+                        let loaded = cache.load(&dir);
+                        compiled |= loaded.compiled && loaded.rules.lists != 0;
+                        Box::new(loaded.rules)
+                    };
                     if first {
-                        let rules = compile();
+                        let rules = prepare();
                         let after = if rules.lists == catalog::LISTS.len() {
                             catalog::next_check(&dir)
                         } else {
@@ -144,17 +151,17 @@ impl Service {
                             refreshing: refresh,
                         };
                         if !refresh {
-                            return local;
+                            return (local, compiled);
                         }
                         // Even a forced refresh on the empty home screen must
                         // make local filtering available before network I/O.
                         if events.send_event(Msg::Filters(local)).is_err() {
-                            return Update::Failed;
+                            return (Update::Failed, false);
                         }
                     }
-                    match catalog::refresh(&dir, force) {
+                    let update = match catalog::refresh(&dir, force) {
                         Ok(result) => Update::Refreshed {
-                            rules: (result.changed != 0).then(compile),
+                            rules: (result.changed != 0).then(prepare),
                             failed: result.failed,
                             after: if result.failed == 0 {
                                 catalog::next_check(&dir).max(Duration::from_secs(60))
@@ -163,16 +170,10 @@ impl Service {
                             },
                         },
                         Err(_) => Update::Failed,
-                    }
+                    };
+                    (update, compiled)
                 })
-                .unwrap_or(Update::Failed);
-                let compiled = match &update {
-                    Update::Loaded { rules, .. }
-                    | Update::Refreshed {
-                        rules: Some(rules), ..
-                    } => !rules.source_hashes.is_empty(),
-                    _ => false,
-                };
+                .unwrap_or((Update::Failed, false));
                 // Closing the window may race the last validated subscription.
                 let _ = events.send_event(Msg::Filters(update));
                 if compiled {

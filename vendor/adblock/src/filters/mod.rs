@@ -3,6 +3,7 @@
 mod abstract_network;
 mod network_matchers;
 
+pub mod atlas;
 pub mod cosmetic;
 pub(crate) mod fb_builder;
 pub(crate) mod fb_network;

@@ -3,7 +3,7 @@
 mod stream;
 mod youtube_live;
 
-use crate::{Browser, Msg, Result, Sleep, mcp, web};
+use crate::{Browser, Msg, Result, Sleep, mcp, shields::PrivateLevel, web};
 use std::{
     fs,
     path::PathBuf,
@@ -109,7 +109,7 @@ impl Run {
                     Scenario::Retention => driver.retention(),
                     Scenario::NativeRest { downloads } => driver.native_rest(downloads),
                     Scenario::All => driver.scenario(root, screen == 1),
-                    Scenario::Play => driver.play(screen == 1),
+                    Scenario::Play => driver.play(screen == 1, root),
                 })) {
                     Ok(Ok(())) => ok.store(true, Ordering::Release),
                     Ok(Err(err)) => eprintln!("Autoteste interrompido: {err}"),
@@ -199,7 +199,7 @@ impl Driver {
     fn command(&self, code: i32) -> Result<()> {
         self.ui(move |b| b.command(code))
     }
-    fn evaluate(&self, script: &'static str) -> Result<bool> {
+    fn script_result(&self, script: &'static str) -> Result<String> {
         let (tx, rx) = mpsc::channel();
         self.ui(move |b| {
             b.current()
@@ -207,11 +207,14 @@ impl Driver {
                 .as_ref()
                 .ok_or("WebView ausente")?
                 .evaluate_script_with_callback(script, move |s| {
-                    let _ = tx.send(s == "true");
+                    let _ = tx.send(s);
                 })?;
             Ok(())
         })?;
         Ok(rx.recv_timeout(Duration::from_secs(3))?)
+    }
+    fn evaluate(&self, script: &'static str) -> Result<bool> {
+        Ok(self.script_result(script)? == "true")
     }
     fn eval(&self, script: &'static str) -> Result<()> {
         ensure(
@@ -334,7 +337,7 @@ impl Driver {
         );
         Ok(())
     }
-    fn play(&self, visible: bool) -> Result<()> {
+    fn play(&self, visible: bool, root: PathBuf) -> Result<()> {
         if visible {
             // Open directly from the home page, then exercise the Settings route too.
             self.command(103)?;
@@ -401,6 +404,10 @@ impl Driver {
                     && enlarged.position.to_physical::<i32>(1.).x > 0,
                 "painel ampliado após troca de lados",
             )?;
+            Ok(())
+        })?;
+        self.verify_snapshot(root)?;
+        self.ui(|b| {
             b.adjust_panes(1, 2)?;
             b.tab_action(1, 98)?;
             ensure(!b.tabs[0].visible && b.peer().is_none(), "saída da divisão")?;
@@ -841,6 +848,7 @@ impl Driver {
             !root.join("DevelopmentProfile").exists(),
             "perfil comum criado durante uso privado",
         )?;
+        self.visual_modes()?;
         self.navigate("https://fixture.invalid/public")?;
         self.site_controls()?;
         self.extras(root.clone())?;
@@ -912,8 +920,21 @@ impl Driver {
         }
         self.ui(|b| {
             b.queue_tab("https://fixture.invalid/later", false)?;
-            b.close(b.tabs.len() - 1)?;
-            b.command(67)
+            let at = b.tabs.len() - 1;
+            let original_id = b.tabs[at].id;
+            b.queue_tab("https://fixture.invalid/still-queued", false)?;
+            let neighbour = b.tabs[at + 1].id;
+            b.close(at)?;
+            b.command(67)?;
+            ensure(
+                b.active == at
+                    && b.current().id != original_id
+                    && b.tabs.get(at + 1).is_some_and(|t| {
+                        t.id == neighbour && t.queued.is_some() && t.view.is_none()
+                    }),
+                "Ctrl+Shift+T deve preservar posição e a aba vizinha em espera",
+            )?;
+            b.close(at + 1)
         })?;
         self.until("reabrir aba fechada", |b| {
             b.current().url == "https://fixture.invalid/later" && !b.current().loading
@@ -1247,8 +1268,7 @@ impl Driver {
         println!("Saída WARP confirmada no WebView, aba comum fora da ponte.");
         Ok(())
     }
-    fn extras(&self, root: PathBuf) -> Result<()> {
-        use crate::extensions::{Op, run};
+    fn verify_snapshot(&self, root: PathBuf) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.ui(move |b| {
             crate::snapshot::capture(b, move |bytes| {
@@ -1258,11 +1278,15 @@ impl Driver {
         let png = rx
             .recv_timeout(Duration::from_secs(8))?
             .ok_or("captura vazia")?;
-        let dir = root.join("extensão de teste");
         ensure(
-            self.ui(move |_| crate::snapshot::verify(&png, &root))?,
+            self.ui(move |b| crate::snapshot::verify(b, &png, &root))?,
             "recorte ou salvamento da imagem",
-        )?;
+        )
+    }
+    fn extras(&self, root: PathBuf) -> Result<()> {
+        use crate::extensions::{Op, run};
+        let dir = root.join("extensão de teste");
+        self.verify_snapshot(root)?;
         println!("Favorito cifrado sem duplicar e captura PNG recortada sem substituir arquivo.");
         fs::create_dir(&dir)?;
         fs::write(
@@ -1481,6 +1505,9 @@ impl Driver {
             let active = b.current();
             ensure(
                 active.standby.reduced()
+                    && active.can_leave_for_return()
+                    && !active.can_time_return()
+                    && !active.can_sleep(false)
                     && web::low_memory_target(active.view.as_ref().ok_or("sem página")?)?,
                 "guardar link desfez a economia da página selecionada",
             )?;
@@ -2792,6 +2819,41 @@ impl Driver {
         Ok(())
     }
 
+    fn visual_modes(&self) -> Result<()> {
+        use crate::site_visual::Modes;
+        let both = Modes {
+            dark: true,
+            modern: crate::site_visual::Modern::Manual,
+        };
+        self.navigate("https://fixture.invalid/visual")?;
+        self.eval("window.originalFont=getComputedStyle(document.documentElement).fontFamily;document.querySelector('input').value='texto';true")?;
+        self.ui(move |b| b.set_visual(both))?;
+        self.eval("getComputedStyle(document.body).backgroundColor==='rgb(21, 24, 30)' && getComputedStyle(document.documentElement).fontFamily.includes('system-ui')")?;
+        self.ui(|b| b.set_visual(Modes::default()))?;
+        self.eval("document.querySelector('input').value==='texto' && getComputedStyle(document.documentElement).fontFamily===window.originalFont && getComputedStyle(document.body).backgroundColor==='rgb(255, 255, 255)'")?;
+        self.ui(move |b| b.set_visual(both))?;
+        self.navigate("https://fixture.invalid/visual?next")?;
+        self.eval("getComputedStyle(document.body).backgroundColor==='rgb(21, 24, 30)' && getComputedStyle(document.documentElement).fontFamily.includes('system-ui')")?;
+        self.ui(|b| b.set_visual(Modes::default()))?;
+        let auto = Modes {
+            modern: crate::site_visual::Modern::Automatic,
+            dark: false,
+        };
+        self.ui(move |b| b.set_visual(auto))?;
+        self.eval("!getComputedStyle(document.body).getPropertyValue('--vh-paper')")?;
+        self.navigate("https://fixture.invalid/visual-article")?;
+        self.eval("!!getComputedStyle(document.body).getPropertyValue('--vh-paper') && document.links.length===1")?;
+        self.ui(move |b| b.set_visual(both))?;
+        self.eval(
+            "getComputedStyle(document.body).colorScheme==='dark' && document.links.length===1",
+        )?;
+        self.ui(|b| b.set_visual(Modes::default()))?;
+        self.eval("!getComputedStyle(document.body).getPropertyValue('--vh-paper') && document.links.length===1")?;
+        println!(
+            "Visual dos sites: combinação, formulário, restauração, detecção e nova navegação confirmados."
+        );
+        Ok(())
+    }
     fn late_filter(&self) -> Result<()> {
         // Create the slot only after DOMContentLoaded. The fixture's third-party
         // request was blocked, so one delayed generic pass should run.
@@ -2811,22 +2873,49 @@ impl Driver {
         println!("Espaço de anúncio tardio ocultado sem verificação contínua.");
         Ok(())
     }
-    fn private_compatibility(&self) -> Result<()> {
-        self.navigate("https://fixture.invalid/account")?;
-        ensure(
-            self.evaluate("!window.login && document.images[0].naturalWidth===16")?,
-            "no modo equilibrado só a imagem externa deveria carregar",
+    fn private_account(&self, level: PrivateLevel) -> Result<()> {
+        const ACCOUNT: &str = "https://fixture.invalid/account";
+        let (id, previous) = self.ui(move |b| {
+            let tab = b.current();
+            ensure(tab.private, "conta fora da aba privada")?;
+            ensure(
+                tab.page.private_level() == level,
+                "nível privado incorreto antes da navegação",
+            )?;
+            Ok((tab.id, tab.page.navigation_count()))
+        })?;
+        // All three navigations deliberately reuse the exact same URLs. A
+        // new request alone does not prove the old document was replaced.
+        self.eval("document.vhPrevious = true; document.vhPrevious === true")?;
+        self.navigate(ACCOUNT)?;
+        let blocked = self.ui(move |b| {
+            let tab = b.current();
+            ensure(
+                tab.id == id && tab.private && tab.url == ACCOUNT,
+                "aba ou destino da conta mudou",
+            )?;
+            ensure(
+                tab.page.private_level() == level,
+                "nível privado mudou durante a navegação",
+            )?;
+            ensure(
+                tab.page.navigation_count() > previous && !tab.page.navigation.busy(),
+                "navegação da conta não concluída",
+            )?;
+            Ok(tab.page.blocked())
+        })?;
+        let report = self.script_result(
+            "[document.vhPrevious === undefined, document.images[0]?.complete, document.images[0]?.naturalWidth, typeof window.login]",
         )?;
+        check_account(level, blocked, &report)
+    }
+    fn private_compatibility(&self) -> Result<()> {
+        self.private_account(PrivateLevel::Balanced)?;
         self.command(61)?;
         self.command(62)?;
         self.command(11)?;
-        self.navigate("https://fixture.invalid/account")?;
-        ensure(
-            self.evaluate(
-                "window.draft='kept'; !window.login && document.images[0].naturalWidth===0",
-            )?,
-            "terceiros permitidos no modo estrito",
-        )?;
+        self.private_account(PrivateLevel::Strict)?;
+        self.eval("window.draft='kept'; window.draft==='kept'")?;
         self.command(61)?;
         self.command(64)?;
         self.command(11)?;
@@ -2834,13 +2923,7 @@ impl Driver {
             self.evaluate("window.draft==='kept'")?,
             "recarga ao mudar de proteção",
         )?;
-        self.navigate("https://fixture.invalid/account")?;
-        ensure(
-            self.evaluate(
-                "document.images[0].naturalWidth===16 && typeof window.login==='function'",
-            )?,
-            "imagem ou script de login bloqueado no modo compatível",
-        )?;
+        self.private_account(PrivateLevel::Compatible)?;
         self.eval("navigator.globalPrivacyControl===true && !window.RTCPeerConnection")?;
         self.eval("login(); document.cookie==='session=active'")?;
         self.eval("document.forms[0].requestSubmit(); true")?;
@@ -3000,6 +3083,32 @@ impl Driver {
     }
 }
 
+fn check_account(level: PrivateLevel, blocked: u32, report: &str) -> Result<()> {
+    let (fresh, complete, width, login): (bool, bool, u32, &str) = serde_json::from_str(report)
+        .map_err(|_| "documento da conta sem imagem ou resposta válida")?;
+    ensure(fresh, "a conta ainda usa o documento anterior")?;
+    ensure(complete, "imagem da conta ainda pendente")?;
+    let (mode, expected_width, expected_login, minimum) = match level {
+        PrivateLevel::Balanced => ("equilibrado", 16, "undefined", 1),
+        PrivateLevel::Strict => ("estrito", 0, "undefined", 2),
+        PrivateLevel::Compatible => ("compatível", 16, "function", 0),
+    };
+    // A missing resource alone is not evidence of a policy block.
+    let reason = if width != expected_width {
+        "imagem externa divergente"
+    } else if login != expected_login {
+        "script de login divergente"
+    } else if blocked < minimum {
+        "bloqueios insuficientes"
+    } else {
+        return Ok(());
+    };
+    Err(
+        format!("{reason} no modo {mode} (largura={width}, login={login}, bloqueios={blocked})")
+            .into(),
+    )
+}
+
 fn is_suspended(view: &WebView) -> Result<bool> {
     let mut suspended = BOOL::default();
     // SAFETY: called inside Driver::ui on the owning STA with a live output.
@@ -3152,6 +3261,16 @@ fn fixture_response(
             Ok((script, SCRIPT))
         }
         "https://other.invalid/third.js" => Ok((b"window.cross=true", SCRIPT)),
+        "https://fixture.invalid/visual-article" => Ok((
+            br#"<!doctype html><title>Fixture</title><script src="/control.js"></script>
+            <body><h2>Material</h2><hr><p><a href="/control">Abrir</a></p>"#,
+            "Content-Type: text/html; charset=utf-8",
+        )),
+        "https://fixture.invalid/visual" | "https://fixture.invalid/visual?next" => Ok((
+            br#"<!doctype html><title>Fixture</title><script src="/control.js"></script>
+            <body bgcolor="white"><p>Texto</p><input>"#,
+            "Content-Type: text/html; charset=utf-8",
+        )),
         "https://fixture.invalid/account" => Ok((
             br#"<!doctype html><title>Fixture</title><script src="/control.js"></script>
             <img src="https://other.invalid/avatar.svg">
@@ -3195,5 +3314,30 @@ fn fixture_response(
         }
         "https://fixture.invalid/file.txt" => Ok((ATTACHMENT, FILE)),
         _ => Ok((PAGE, "Content-Type: text/html; charset=utf-8")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PrivateLevel::*, check_account};
+
+    #[test]
+    fn account_requires_a_new_document_and_effective_blocks() {
+        let strict = r#"[true,true,0,"undefined"]"#;
+        assert!(check_account(Balanced, 1, r#"[true,true,16,"undefined"]"#).is_ok());
+        assert!(check_account(Strict, 2, strict).is_ok());
+        assert!(check_account(Compatible, 0, r#"[true,true,16,"function"]"#).is_ok());
+        assert!(check_account(Strict, 1, strict).is_err());
+        assert!(check_account(Strict, 2, r#"[false,true,0,"undefined"]"#).is_err());
+        assert!(check_account(Strict, 2, r#"[true,false,0,"undefined"]"#).is_err());
+        assert!(check_account(Strict, 2, "null").is_err());
+    }
+
+    #[test]
+    fn account_distinguishes_image_reuse_from_login_execution() {
+        let avatar = check_account(Strict, 1, r#"[true,true,16,"undefined"]"#).unwrap_err();
+        let login = check_account(Strict, 1, r#"[true,true,0,"function"]"#).unwrap_err();
+        assert!(avatar.to_string().contains("imagem externa"));
+        assert!(login.to_string().contains("script de login"));
     }
 }

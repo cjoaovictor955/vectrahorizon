@@ -35,45 +35,36 @@ fn safe_component(name: &str) -> bool {
     {
         return false;
     }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) && !stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|suffix| {
-            matches!(
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return false;
+    }
+    !stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+        (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && matches!(
                 suffix,
                 "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
-        })
+    })
 }
 
 fn safe_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    !matches!(lower.as_str(), "desktop.ini" | "autorun.inf")
-        && ![
-            ".lnk",
-            ".url",
-            ".scf",
-            ".library-ms",
-            ".search-ms",
-            ".website",
-        ]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    !name.eq_ignore_ascii_case("desktop.ini")
+        && !name.eq_ignore_ascii_case("autorun.inf")
+        && !name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["lnk", "url", "scf", "library-ms", "search-ms", "website"]
+                .iter()
+                .any(|blocked| ext.eq_ignore_ascii_case(blocked))
+        })
 }
 
 pub(super) fn suggestion(path: &str) -> String {
     // Never pass Shell expansions, path components, or a truncated extension to IFileDialog.
     let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
-    if name.encode_utf16().count() <= 120
+    if name.encode_utf16().nth(120).is_none()
         && !name.contains('%')
         && safe_component(name)
         && safe_file(name)
@@ -88,7 +79,7 @@ fn validate_path(path: &Path) -> Result<()> {
     let raw = path.to_str().ok_or(INVALID)?;
     if !raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         || raw.get(1..3) != Some(":\\")
-        || raw.encode_utf16().count() >= 260
+        || raw.encode_utf16().nth(259).is_some()
         || !raw[3..].split('\\').all(safe_component)
         || !safe_file(raw.rsplit('\\').next().ok_or(INVALID)?)
     {
@@ -382,6 +373,38 @@ mod tests {
         for name in ["ação 1.txt", "COM10", "dados.tar.gz", "🚀.png", "100%.csv"] {
             assert!(safe_component(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn shell_names_and_device_prefixes_are_case_insensitive_and_exact() {
+        for name in ["lPt².dat", "cOm0", "conIN$.txt", "pRn .txt", "Com9.bin"] {
+            assert!(!safe_component(name), "{name}");
+        }
+        for name in [
+            "DeSkToP.InI",
+            "AutoRUN.Inf",
+            "🚀.LnK",
+            ".URL",
+            "a.Library-MS",
+        ] {
+            assert_eq!(suggestion(name), "download.bin", "{name}");
+        }
+        for name in [
+            "COM11",
+            "ab🚀.csv",
+            "nação.txt",
+            "a.url.txt",
+            "myDesktop.ini",
+        ] {
+            assert_eq!(suggestion(name), name);
+        }
+    }
+
+    #[test]
+    fn suggestion_counts_utf16_units_without_cutting_the_extension() {
+        let name = format!("{}.txt", "🚀".repeat(58));
+        assert_eq!(suggestion(&name), name);
+        assert_eq!(suggestion(&format!("a{name}")), "download.bin");
     }
 
     #[test]
